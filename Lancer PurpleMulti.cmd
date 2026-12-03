@@ -11,5 +11,4 @@ if errorlevel 1 (
     )
     echo Dependencies could not be updated, starting with the installed ones.
 )
-set "RAM_DATA_DIR=%LOCALAPPDATA%\PurpleMulti"
 start "" ".venv\Scripts\pythonw.exe" "src\main.py"

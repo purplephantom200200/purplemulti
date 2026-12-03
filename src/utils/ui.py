@@ -11,10 +11,19 @@ import threading
 import time
 import webbrowser
 import uuid
+from pathlib import Path
 
 from utils import motion, icons, splash, theme_runtime, theme_styles, ui_kit
 from utils.theme_editor import ThemeEditor
-from utils.app_paths import get_app_dir, get_data_dir, get_resource_path
+from utils.app_paths import (
+    DATA_DIR_ENV,
+    get_app_dir,
+    get_data_dir,
+    get_default_data_dir,
+    get_preferred_data_dir,
+    get_resource_path,
+    set_preferred_data_dir,
+)
 from utils.version import APP_VERSION
 
 _ROOT_DIR = get_app_dir()
@@ -73,6 +82,7 @@ import features.headless_manager as headless_manager_mod
 import features.presence as presence_mod
 import features.private_servers as private_servers_mod
 import features.roblox_downloader as roblox_downloader_mod
+import features.roblox_plus as roblox_plus_mod
 import features.roblox_settings as roblox_settings_mod
 import features.updater as updater_mod
 import features.websocket_server as ws_mod
@@ -299,18 +309,6 @@ class _DragDropFilter(QObject):
         self.abort()
 
 
-class _ComboRightClickFilter(QObject):
-    # Right-clicking a QComboBox popup normally closes it before a context
-    # menu can show. Consuming the press here keeps the popup open underneath.
-    right_clicked = Signal(QPoint)
-
-    def eventFilter(self, obj, event):
-        if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.RightButton:
-            self.right_clicked.emit(event.pos())
-            return True
-        return False
-
-
 class _ActionComboBox(QComboBox):
     action_requested = Signal()
 
@@ -352,14 +350,15 @@ class _Bridge(QObject):
     roblox_download_progress = Signal(int, str) # (percent 0-100, current operation)
     roblox_download_done = Signal(bool, str, str) # (success, result_type, message)
     presence_update = Signal(object) # set[str] of online usernames
+    plus_status_done = Signal(object) # usernames whose plus status changed
     cookie_validated = Signal(str, str) # (username, status) from validator worker
+    cookie_check_done = Signal(object) # (usernames, start time) from a manual cookie check
     update_available = Signal(str) # (latest_version) from update check worker
     update_check_finished = Signal(object) # OperationResult from a manual update check
     update_progress = Signal(int) # (pct 0-100) from auto download worker
     update_done = Signal(bool, str) # (success, error_msg) from auto download worker
     join_place_resolved = Signal(object) # dict payload from Place ID resolution worker
     recent_game_saved = Signal() # a recent-game entry was written and needs a list refresh
-    favorite_place_resolved = Signal(object) # dict payload from Save Current Game resolution
     headless_update = Signal(object) # list[dict] of running Roblox processes from Headless Manager scan
     headless_avatar_ready = Signal(int, object) # (pid, image_bytes) from Headless Manager avatar worker
     roblox_settings_loaded = Signal(object) # OperationResult from Roblox settings load
@@ -998,6 +997,7 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         self._tray_restore_maximized = False
         self._tray_detached_states: dict[int, str] = {}
         self._shutdown_cleanup_done = False
+        self._browser_home_stop = threading.Event()
         self._admin_restart_pending = False
         self._page_hosts: dict[int, _DetachablePageHost] = {}
         self._detached_windows: dict[int, _DetachedPageWindow] = {}
@@ -1051,7 +1051,9 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         self._bridge.roblox_download_progress.connect(self._on_roblox_download_progress)
         self._bridge.roblox_download_done.connect(self._on_roblox_download_done)
         self._bridge.presence_update.connect(self._on_presence_update)
+        self._bridge.plus_status_done.connect(self._on_plus_status_done)
         self._bridge.cookie_validated.connect(self._on_cookie_validated)
+        self._bridge.cookie_check_done.connect(self._on_cookie_check_done)
         self._bridge.console_wakeup.connect(self._drain_console_queue)
         diagnostics.set_console_wakeup(self._bridge.console_wakeup.emit)
         self._bridge.update_available.connect(self._on_update_available)
@@ -1061,7 +1063,6 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         self._bridge.login_challenge.connect(self._on_login_challenge)
         self.manager.login_challenge_callback = self._bridge.login_challenge.emit
         self._bridge.recent_game_saved.connect(self._refresh_recent_games)
-        self._bridge.favorite_place_resolved.connect(self._on_favorite_place_resolved)
         self._bridge.headless_update.connect(self._on_headless_update)
         self._bridge.headless_avatar_ready.connect(self._on_headless_avatar_ready)
         self._bridge.roblox_settings_loaded.connect(self._on_roblox_settings_loaded)
@@ -1089,9 +1090,12 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         self._cv_mod = cookie_validator_mod
         self._animations_on = motion.animations_enabled(actions.load_ui_settings())
         self._cv_validator = None
+        # last check per account, not saved
+        self._cookie_checks: dict[str, tuple[str, float]] = {}
         self._invalid_badges: dict[str, QLabel] = {}
         self._account_avatar_containers: dict[str, QWidget] = {}
         self._account_name_labels: dict[str, QLabel] = {}
+        self._plus_badges: dict[str, QLabel] = {}
         self._account_rows: dict[str, QWidget] = {}
 
         self._avatar_labels: dict[str, QLabel] = {}
@@ -1130,6 +1134,7 @@ class AccountManagerUIQt(QMainWindow): # Main Window
 
         self._apply_stylesheet()
         self._build_ui()
+        splash.status("Finishing setup", 0.9)
         self._setup_system_tray()
 
         _data_folder = get_data_dir()
@@ -1728,6 +1733,9 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         choice_lay.addStretch()
 
         cont_row = QHBoxLayout()
+        choose_folder_btn = QPushButton("Choose Data Folder")
+        choose_folder_btn.clicked.connect(self._on_choose_data_folder)
+        cont_row.addWidget(choose_folder_btn)
         cont_row.addStretch()
         self._setup_continue_btn = QPushButton("Continue")
         ui_kit.set_variant(self._setup_continue_btn, "primary")
@@ -1830,6 +1838,8 @@ class AccountManagerUIQt(QMainWindow): # Main Window
             except Exception as exc:
                 self._setup_pw_err.setText(f"Encryption could not be turned on: {exc}")
                 return
+            self._setup_pw_entry1.clear()
+            self._setup_pw_entry2.clear()
             _show_info(self, "Password Encryption Enabled",
                        "Your accounts are now encrypted with your password.\n"
                        "Keep it safe: there is no way to recover it.")
@@ -1842,6 +1852,7 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         return panel
 
     def _on_setup_complete(self):
+        self._update_encryption_badge()
         self._setup_nav_btn.hide()
         for b in self._normal_nav_btns:
             b.show()
@@ -1969,6 +1980,7 @@ class AccountManagerUIQt(QMainWindow): # Main Window
 
         # Dropdown menu for add button
         add_menu = QMenu(self._add_btn)
+        self._add_btn.setMenu(add_menu)
         act_cookie = add_menu.addAction("Import Cookie")
         act_userpass = add_menu.addAction("Import User:Pass")
         act_creator = add_menu.addAction("Account Creator")
@@ -1977,7 +1989,6 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         act_userpass.triggered.connect(self._on_import_userpass)
         act_creator.triggered.connect(self._on_account_creator)
         act_js.triggered.connect(self._on_add_javascript)
-        self._add_btn.setMenu(add_menu)
         self._add_btn.clicked.connect(self._on_add_account_browser)
 
         note_btn = QPushButton("Edit Note")
@@ -3562,6 +3573,26 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         self._build_auto_lock_section(f, _sec)
 
         f.addWidget(_sec("DATA"))
+        f.addWidget(QLabel("Data Folder"))
+        current_folder = QLineEdit(os.path.normpath(get_data_dir()))
+        current_folder.setReadOnly(True)
+        current_folder.setAccessibleName("Data Folder")
+        f.addWidget(current_folder)
+
+        folder_row = QHBoxLayout()
+        choose_folder = QPushButton("Choose Folder")
+        choose_folder.clicked.connect(self._on_choose_data_folder)
+        folder_row.addWidget(choose_folder)
+        reset_folder = QPushButton("Use LocalAppData")
+        reset_folder.setEnabled(
+            os.path.normcase(os.path.normpath(get_data_dir()))
+            != os.path.normcase(os.path.normpath(get_default_data_dir()))
+            or get_preferred_data_dir() != get_default_data_dir()
+        )
+        reset_folder.clicked.connect(lambda: self._switch_data_folder(None))
+        folder_row.addWidget(reset_folder)
+        f.addLayout(folder_row)
+
         _export_btn = QPushButton("Export Accounts")
         _export_btn.setToolTip(
             "Save all accounts to a file protected by a password you choose.\n"
@@ -4335,9 +4366,12 @@ class AccountManagerUIQt(QMainWindow): # Main Window
     def _start_headless_manager(self) -> None:
         if self._headless_manager is not None:
             return
+        settings = actions.load_ui_settings()
         self._headless_manager = headless_manager_mod.HeadlessManager(
             on_update=lambda rows: self._bridge.headless_update.emit(rows),
-            scan_interval=headless_manager_mod.get_scan_interval(actions.load_ui_settings()),
+            scan_interval=headless_manager_mod.get_scan_interval(settings),
+            manager=getattr(self, "manager", None),
+            auto_hide=headless_manager_mod.get_auto_hide(settings),
         )
         self._headless_manager.start()
         print("[INFO] Headless Manager started.")
@@ -4351,6 +4385,26 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         if hasattr(self, "_headless_list"):
             self._refresh_headless_list([])
         print("[INFO] Headless Manager stopped, Roblox windows restored.")
+
+    def _set_headless_auto_hide(self, usernames: list[str], enabled: bool) -> None:
+        current = headless_manager_mod.get_auto_hide(actions.load_ui_settings())
+        updated = headless_manager_mod.set_auto_hide_value(current, usernames, enabled)
+        actions.save_ui_setting(headless_manager_mod.AUTO_HIDE_SETTING, updated)
+        names = ", ".join(usernames)
+        print(f"[INFO] Auto Hide {'on' if enabled else 'off'} for {names}.")
+        if self._headless_manager is not None:
+            self._headless_manager.set_auto_hide(updated)
+            if enabled:
+                self._headless_manager.rescan_now()
+            if hasattr(self, "_headless_list"):
+                self._refresh_headless_list(self._headless_latest_rows)
+        elif enabled:
+            QMessageBox.information(
+                self,
+                "Headless Manager Is Off",
+                "Auto Hide is saved, but it only works while the Headless Manager is on.\n\n"
+                "Turn it on under Settings > Roblox.",
+            )
 
     def _headless_selected_pid(self) -> int | None:
         item = self._headless_list.currentItem() if self._headless_list else None
@@ -4422,6 +4476,8 @@ class AccountManagerUIQt(QMainWindow): # Main Window
             row_lay.addWidget(name_lbl)
 
             status_str = "hidden" if hidden else "shown"
+            if self._headless_is_auto(username):
+                status_str += ", auto"
             status_color = self._HM_HIDDEN_COLOR if hidden else self._HM_SHOWN_COLOR
             status_lbl = QLabel(status_str)
             status_lbl.setAlignment(Qt.AlignmentFlag.AlignVCenter)
@@ -4471,11 +4527,16 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         except Exception:
             pass
 
+    def _headless_is_auto(self, username: str | None) -> bool:
+        manager = self._headless_manager
+        return bool(manager is not None and manager.is_auto_hide(username))
+
     def _headless_set_status_label(self, pid: int, hidden: bool) -> None:
         lbl = self._headless_status_labels.get(pid)
         if lbl is None:
             return
-        lbl.setText("hidden" if hidden else "shown")
+        username = self._headless_manager.get_pid_username(pid) if self._headless_manager else None
+        lbl.setText(("hidden" if hidden else "shown") + (", auto" if self._headless_is_auto(username) else ""))
         color = self._HM_HIDDEN_COLOR if hidden else self._HM_SHOWN_COLOR
         theme_runtime.bind_style(lbl, f'color: {color}; font-size: 12px;')
 
@@ -4494,12 +4555,26 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         any_shown = any(not self._headless_manager.is_hidden(p) for p in pids)
         any_hidden = any(self._headless_manager.is_hidden(p) for p in pids)
 
+        usernames = sorted({
+            name for name in (self._headless_manager.get_pid_username(p) for p in pids) if name
+        })
+        auto_on = bool(usernames) and all(self._headless_is_auto(name) for name in usernames)
+
         menu = QMenu(self)
         act_hide = menu.addAction("Hide") if any_shown else None
         act_show = menu.addAction("Show") if any_hidden else None
+        act_auto = None
+        if usernames:
+            menu.addSeparator()
+            act_auto = menu.addAction("Auto Hide")
+            act_auto.setCheckable(True)
+            act_auto.setChecked(auto_on)
+            act_auto.setToolTip("Hide this account's Roblox window every time it opens")
 
         chosen = menu.exec(self._headless_list.mapToGlobal(pos))
-        if act_hide and chosen == act_hide:
+        if act_auto and chosen == act_auto:
+            self._set_headless_auto_hide(usernames, not auto_on)
+        elif act_hide and chosen == act_hide:
             for p in pids:
                 self._headless_manager.set_hidden(p, True)
                 self._headless_set_status_label(p, True)
@@ -4759,7 +4834,7 @@ class AccountManagerUIQt(QMainWindow): # Main Window
 
     # Cookie Validator
     def _start_cookie_validator(self) -> None:
-        if self._cv_validator is not None:
+        if self._cv_validator is not None and self._cv_validator.is_alive():
             return
         settings = actions.load_ui_settings()
         if not self._cv_mod.validation_enabled(settings):
@@ -4776,10 +4851,78 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         self._cv_validator.start()
 
     def _on_cookie_validated(self, username: str, status: str) -> None:
+        self._cookie_checks[username] = (status, time.time())
         self._apply_cookie_status_to_row(
             username,
             self._is_account_invalid(username),
         )
+
+    def _on_check_cookies(self, usernames: list[str]) -> None:
+        if self._cv_validator is not None and self._cv_validator.is_alive():
+            QMessageBox.information(
+                self,
+                "Cookie Check Running",
+                "A cookie check is already running. Try again when it finishes.",
+            )
+            return
+        targets = [u for u in usernames if u in self.manager.accounts]
+        if not targets:
+            return
+        print(f"[INFO] Checking cookies for {len(targets)} account(s)...")
+        settings = actions.load_ui_settings()
+        started = time.time()
+        self._cv_validator = self._cv_mod.CookieValidator(
+            self.manager,
+            on_result=lambda u, status: self._bridge.cookie_validated.emit(u, status),
+            on_done=lambda: self._bridge.cookie_check_done.emit((list(targets), started)),
+            delay_sec=self._cv_mod.get_validation_delay(settings),
+            usernames=targets,
+        )
+        self._cv_validator.start()
+
+    def _cookie_check_status(self, username: str, since: float) -> str:
+        # old results count as unknown
+        status, checked_at = self._cookie_checks.get(username, (self._cv_mod.UNKNOWN, 0.0))
+        return status if checked_at >= since else self._cv_mod.UNKNOWN
+
+    def _on_cookie_check_done(self, payload) -> None:
+        usernames, started = payload
+        if len(usernames) == 1:
+            username = usernames[0]
+            text = {
+                self._cv_mod.VALID: f"The cookie for {username} is valid.",
+                self._cv_mod.INVALID: f"The cookie for {username} was rejected by Roblox.",
+            }.get(
+                self._cookie_check_status(username, started),
+                f"The cookie for {username} could not be verified. Check the console for details.",
+            )
+        else:
+            statuses = [self._cookie_check_status(u, started) for u in usernames]
+            text = (
+                f"Checked {len(usernames)} accounts.\n\n"
+                f"Valid: {statuses.count(self._cv_mod.VALID)}\n"
+                f"Invalid: {statuses.count(self._cv_mod.INVALID)}\n"
+                f"Could not verify: {statuses.count(self._cv_mod.UNKNOWN)}"
+            )
+        QMessageBox.information(self, "Cookie Check", text)
+
+    def _cookie_status_tooltip(self, username: str, flagged: bool) -> str:
+        lines = []
+        if flagged:
+            lines += [
+                "Cookie validation received repeated unauthorized responses.",
+                "You can still try launching this account.",
+            ]
+        check = self._cookie_checks.get(username)
+        if check is not None:
+            status, checked_at = check
+            label = {
+                self._cv_mod.VALID: "valid",
+                self._cv_mod.INVALID: "invalid",
+            }.get(status, "could not verify")
+            stamp = time.strftime("%H:%M:%S", time.localtime(checked_at))
+            lines.append(f"Last cookie check: {stamp}, {label}")
+        return "\n".join(lines)
 
     def _apply_cookie_status_to_row(self, username: str, flagged: bool) -> None:
         badge = self._invalid_badges.get(username)
@@ -4793,11 +4936,7 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         name_label = self._account_name_labels.get(username)
         if name_label is not None:
             theme_runtime.bind_style(name_label, 'color: @RAM_WARNING@;' if flagged else '')
-            name_label.setToolTip(
-                "Cookie validation received repeated unauthorized responses.\n"
-                "You can still try launching this account."
-                if flagged else ""
-            )
+            name_label.setToolTip(self._cookie_status_tooltip(username, flagged))
         row = self._account_rows.get(username)
         if row is not None:
             theme_runtime.bind_style(row, '' if flagged else '')
@@ -5656,6 +5795,24 @@ class AccountManagerUIQt(QMainWindow): # Main Window
             print(f"[WARNING] Automatic backup failed: {result.code}: {result.message} {result.detail or ''}")
             self._refresh_auto_backup_status(result.message)
 
+    def _on_choose_data_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Choose Data Folder", get_data_dir())
+        if folder:
+            self._switch_data_folder(folder)
+
+    def _switch_data_folder(self, folder: str | None) -> None:
+        editor = getattr(self, "_theme_editor", None)
+        if editor is not None and not editor.confirm_discard():
+            return
+        try:
+            set_preferred_data_dir(folder)
+        except (OSError, ValueError) as exc:
+            _show_error(self, "Could Not Set Data Folder", str(exc))
+            return
+        app = QApplication.instance()
+        app.setProperty("restart_for_data_folder", True)
+        app.exit(0)
+
     def _on_sett_export_accounts(self) -> None:
         if not self.manager.accounts:
             _show_error(self, "Export Accounts", "There are no saved accounts to export.")
@@ -6205,6 +6362,7 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         if self._shutdown_cleanup_done:
             return
         self._shutdown_cleanup_done = True
+        self._browser_home_stop.set()
         try:
             self._close_detached_pages()
         except Exception:
@@ -6367,11 +6525,6 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         self._place_id_edit.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self._place_id_edit.lineEdit().setPlaceholderText("e.g. 10449761463") # This game is fun
         self._place_id_edit.currentTextChanged.connect(self._on_place_id_changed)
-        self._place_id_edit.activated.connect(self._on_favorite_selected)
-        self._favorite_ctx_filter = _ComboRightClickFilter(self)
-        self._favorite_ctx_filter.right_clicked.connect(self._on_favorite_context_menu)
-        self._place_id_edit.view().viewport().installEventFilter(self._favorite_ctx_filter)
-        self._refresh_favorites_dropdown()
         lay.addWidget(self._place_id_edit)
 
         # Private server
@@ -6398,12 +6551,9 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         act_join_user = self._join_menu.addAction("Join User")
         act_job_id = self._join_menu.addAction("Job ID")
         act_small_srv = self._join_menu.addAction("Small Server")
-        self._join_menu.addSeparator()
-        act_save_fav = self._join_menu.addAction("Save Current Game")
         act_join_user.triggered.connect(self._on_join_user)
         act_job_id.triggered.connect(self._on_join_job_id)
         act_small_srv.triggered.connect(self._on_join_small_server)
-        act_save_fav.triggered.connect(self._on_save_current_game)
 
         self._join_arrow = QToolButton()
         self._join_arrow.setObjectName("splitArrow")
@@ -6424,7 +6574,21 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         home_btn = QPushButton("Launch Roblox Home")
         theme_runtime.bind_icon(home_btn, "home")
         home_btn.clicked.connect(self._on_launch_home)
-        lay.addWidget(home_btn)
+        home_menu = QMenu(self)
+        home_menu.addAction("Launch Browser Home", self._on_launch_browser_home)
+        home_arrow = QToolButton()
+        home_arrow.setObjectName("splitArrow")
+        home_arrow.setToolTip("More ways to open Roblox")
+        theme_runtime.bind_icon(home_arrow, "chevron")
+        home_arrow.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        home_arrow.setMenu(home_menu)
+        home_arrow.setFixedWidth(38)
+        home_arrow.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        home_row = QHBoxLayout()
+        home_row.setSpacing(6)
+        home_row.addWidget(home_btn, 1)
+        home_row.addWidget(home_arrow)
+        lay.addLayout(home_row)
 
         lay.addSpacing(8)
         lay.addWidget(ui_kit.field_label("Recent games"))
@@ -6467,6 +6631,17 @@ class AccountManagerUIQt(QMainWindow): # Main Window
 
     def _make_placeholder_pixmap(self, size: int = avatars.AVATAR_SIZE) -> QPixmap:
         return theme_runtime.placeholder_pixmap(size)
+
+    @staticmethod
+    def _create_plus_badge() -> QLabel:
+        badge = QLabel()
+        badge.setObjectName("plusBadge")
+        badge.setFixedSize(16, 16)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setPixmap(icons.pixmap("roblox_plus", "#FFFFFF", 14))
+        badge.setToolTip("Roblox Plus")
+        theme_runtime.bind_style(badge, 'background: transparent;')
+        return badge
 
     @staticmethod
     def _create_invalid_badge(container: QWidget) -> QLabel:
@@ -6549,6 +6724,7 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         self._invalid_badges.clear()
         self._account_avatar_containers.clear()
         self._account_name_labels.clear()
+        self._plus_badges.clear()
         self._account_rows.clear()
         account_items = list(self.manager.accounts.items())
         activity_enabled = bool(
@@ -6635,12 +6811,14 @@ class AccountManagerUIQt(QMainWindow): # Main Window
             name_lbl.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
             if flagged:
                 theme_runtime.bind_style(name_lbl, 'color: @RAM_WARNING@;')
-                name_lbl.setToolTip(
-                    "Cookie validation received repeated unauthorized responses.\n"
-                    "You can still try launching this account."
-                )
+            name_lbl.setToolTip(self._cookie_status_tooltip(username, flagged))
             row_lay.addWidget(name_lbl)
             self._account_name_labels[username] = name_lbl
+
+            plus_lbl = self._create_plus_badge()
+            plus_lbl.setVisible(roblox_plus_mod.has_plus(data))
+            row_lay.addWidget(plus_lbl)
+            self._plus_badges[username] = plus_lbl
 
             if note: # Note display
                 note_lbl = QLabel(note)
@@ -6708,6 +6886,7 @@ class AccountManagerUIQt(QMainWindow): # Main Window
 
         self._rebuild_group_bar()
         self._load_avatars_async()
+        self._load_plus_async()
         self._update_activity_rows()
 
 
@@ -6847,6 +7026,18 @@ class AccountManagerUIQt(QMainWindow): # Main Window
             on_complete=lambda: self.manager.save_accounts(),
         )
 
+    def _load_plus_async(self):
+        roblox_plus_mod.sync_plus_status(
+            self.manager,
+            on_done=lambda changed: self._bridge.plus_status_done.emit(changed),
+        )
+
+    def _on_plus_status_done(self, changed):
+        for username in changed:
+            badge = self._plus_badges.get(username)
+            if badge is not None and isValid(badge):
+                badge.setVisible(roblox_plus_mod.has_plus(self.manager.accounts.get(username)))
+
     def _on_avatar_ready(self, username: str, img_bytes: object):
         # Convert byte to circular pixmap
         try:
@@ -6870,8 +7061,9 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         dialog = _GamesSelectorDialog(self)
         try:
             if dialog.exec() == QDialog.DialogCode.Accepted and dialog.selected_place_id:
+                private_server = getattr(dialog, "selected_private_server", "")
                 self._place_id_edit.setCurrentText(dialog.selected_place_id)
-                self._private_server_edit.setCurrentText("")
+                self._private_server_edit.setCurrentText(private_server if isinstance(private_server, str) else "")
         finally:
             dialog.deleteLater()
 
@@ -6989,90 +7181,6 @@ class AccountManagerUIQt(QMainWindow): # Main Window
                 self._bridge.game_name_ready.emit("")
 
         threading.Thread(target=_resolve_worker, daemon=True, name="resolve-current-place").start()
-
-    def _refresh_favorites_dropdown(self):
-        current = self._place_id_edit.currentText()
-        self._place_id_edit.blockSignals(True)
-        self._place_id_edit.clear()
-        for fav in favorites_mod.load_favorites():
-            place_id = str(fav.get("place_id", ""))
-            name = fav.get("name") or place_id
-            private_server = fav.get("private_server", "")
-            self._place_id_edit.addItem(name, (place_id, private_server))
-        self._place_id_edit.setCurrentText(current)
-        self._place_id_edit.blockSignals(False)
-
-    def _on_favorite_selected(self, index: int):
-        data = self._place_id_edit.itemData(index)
-        if not data:
-            return
-        place_id, private_server = data
-        self._place_id_edit.setCurrentText(str(place_id))
-        self._private_server_edit.setCurrentText(private_server or "")
-
-    def _on_favorite_context_menu(self, pos):
-        view = self._place_id_edit.view()
-        index = view.indexAt(pos)
-        if not index.isValid():
-            return
-        data = self._place_id_edit.itemData(index.row())
-        if not data:
-            return
-        place_id, private_server = data
-
-        menu = QMenu(self)
-        act_remove = menu.addAction("Remove")
-        chosen = menu.exec(view.viewport().mapToGlobal(pos))
-        if chosen == act_remove:
-            favorites_mod.remove_favorite(place_id, private_server)
-            self._refresh_favorites_dropdown()
-            self._place_id_edit.hidePopup()
-
-    def _on_save_current_game(self):
-        place_id = self._place_id_edit.currentText().strip()
-        private = self._private_server_edit.currentText().strip()
-
-        if not place_id and not private:
-            _show_error(self, "Missing Place ID", "Enter a Place ID or a Private Server Link first.")
-            return
-
-        if place_id:
-            self._prompt_save_favorite(place_id, private)
-            return
-
-        usernames = self._get_selected_usernames()
-        cookie = self.manager.accounts.get(usernames[0], {}).get("cookie", "") if usernames else ""
-
-        def _resolve_worker():
-            resolved_pid, _ = RobloxAPI.resolve_share_url(private, cookie=cookie)
-            self._bridge.favorite_place_resolved.emit({
-                "private": private,
-                "effective_place_id": str(resolved_pid) if resolved_pid else "",
-            })
-
-        threading.Thread(target=_resolve_worker, daemon=True, name="resolve-save-favorite").start()
-
-    def _on_favorite_place_resolved(self, payload: dict):
-        effective_place_id = payload.get("effective_place_id", "")
-        if not effective_place_id:
-            _show_error(
-                self, "Invalid Private Server",
-                "Could not resolve a Place ID from the Private Server Link.",
-            )
-            return
-        self._prompt_save_favorite(effective_place_id, payload["private"])
-
-    def _prompt_save_favorite(self, place_id: str, private: str):
-        default_name = self._game_name_label.text().replace("Current: ", "").strip() or place_id
-        name, ok = QInputDialog.getText(
-            self, "Save Current Game", "Name for this favorite:", text=default_name,
-        )
-        if not ok or not name.strip():
-            return
-
-        favorites_mod.add_favorite(place_id, name.strip(), private)
-        self._refresh_favorites_dropdown()
-        print(f"[SUCCESS] Saved favorite: {name.strip()} (Place {place_id})")
 
     def _on_add_account_browser(self):
         actions.add_account_browser(
@@ -7433,6 +7541,17 @@ class AccountManagerUIQt(QMainWindow): # Main Window
             on_done=self._emit_launch_done,
         )
 
+    def _on_launch_browser_home(self):
+        usernames = self._get_selected_usernames()
+        if len(usernames) != 1:
+            _show_error(self, "Select One Account", "Select one account to launch Roblox Home in a browser.")
+            return
+        if not self._guard_invalid(usernames) or not self._confirm_launch("Browser Home", usernames):
+            return
+        actions.launch_browser_home(
+            self.manager, usernames[0], self._browser_home_stop, self._emit_launch_done,
+        )
+
     def _on_kill_all_roblox(self):
         if not actions.is_roblox_running():
             _show_info(
@@ -7485,6 +7604,10 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         )
         if not operation_result:
             self._show_operation_error(operation_result)
+            return
+        # launch may have cleared a flag
+        for username in list(self._invalid_badges):
+            self._apply_cookie_status_to_row(username, self._is_account_invalid(username))
 
     def _operation_error_message_text(self, result: OperationResult) -> str:
         lines = [
@@ -7593,6 +7716,13 @@ class AccountManagerUIQt(QMainWindow): # Main Window
 
         act_join = menu.addAction("Join Place ID")
         act_note = menu.addAction("Edit Note")
+        act_check = menu.addAction("Check Cookies" if is_multi else "Check Cookie")
+        auto_targets = multi_sel if is_multi else [username]
+        auto_saved = headless_manager_mod.get_auto_hide(S)
+        auto_on = all(name in auto_saved for name in auto_targets)
+        act_auto_hide = menu.addAction("Auto Hide Window")
+        act_auto_hide.setCheckable(True)
+        act_auto_hide.setChecked(auto_on)
         menu.addSeparator()
 
         # Copy Contents submenu
@@ -7641,6 +7771,10 @@ class AccountManagerUIQt(QMainWindow): # Main Window
             self._on_join_place()
         elif chosen == act_note:
             self._on_edit_note()
+        elif chosen == act_check:
+            self._on_check_cookies(multi_sel if is_multi else [username])
+        elif chosen == act_auto_hide:
+            self._set_headless_auto_hide(auto_targets, not auto_on)
         elif chosen == act_remove:
             self._on_remove_account()
         elif chosen in (act_copy_user, act_copy_pass, act_copy_up, act_copy_cookie):
@@ -7824,15 +7958,21 @@ class AccountManagerUIQt(QMainWindow): # Main Window
 class _GamesSelectorBridge(QObject):
     loaded = Signal(int, object)
     thumbnail = Signal(int, str, object)
+    favorites_loaded = Signal(int, object)
+    favorite_thumbnail = Signal(int, str, object)
+
+
+# item data role for a favorite's private server link
+_PRIVATE_SERVER_ROLE = Qt.ItemDataRole.UserRole + 1
 
 
 class _GameItemDelegate(QStyledItemDelegate):
-
-
-    def __init__(self, dialog):
-        super().__init__(dialog.games)
+    def __init__(self, dialog, view=None, images_attr="_images"):
+        view = view if view is not None else dialog.games
+        super().__init__(view)
         self._dialog = dialog
-        theme_runtime.bind_paint(dialog.games.viewport())
+        self._images_attr = images_attr
+        theme_runtime.bind_paint(view.viewport())
 
     def paint(self, painter, option, index):
         background = QStyleOptionViewItem(option)
@@ -7841,6 +7981,7 @@ class _GameItemDelegate(QStyledItemDelegate):
         background.icon = QIcon()
         option.widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, background, painter, option.widget)
         game = index.data(Qt.ItemDataRole.UserRole)
+        private_server = index.data(_PRIVATE_SERVER_ROLE)
         is_list = self._dialog.list_view.isChecked()
         image_rect = option.rect.adjusted(8, 8, -8, -8)
         image_rect.setWidth(72 if is_list else 128)
@@ -7848,14 +7989,24 @@ class _GameItemDelegate(QStyledItemDelegate):
         painter.save()
         painter.setClipRect(option.rect)
         painter.fillRect(image_rect, QColor(theme_runtime.color('INPUT')))
-        pixmap = self._dialog._images.get(game.universe_id)
+        pixmap = getattr(self._dialog, self._images_attr).get(game.universe_id)
         if pixmap is not None:
             painter.drawPixmap(image_rect, pixmap, pixmap.rect())
         else:
             placeholder = icons.pixmap("home", theme_runtime.color('MUTED'), 24)
             painter.drawPixmap(image_rect.center() - QPoint(12, 12), placeholder)
-        title_rect = option.rect.adjusted(92, 12, -8, -30) if is_list else option.rect.adjusted(8, 142, -8, -8)
         font = QFont(option.font)
+        if private_server:
+            # private server badge on the thumbnail corner
+            font.setPixelSize(9)
+            font.setBold(True)
+            painter.setFont(font)
+            badge = painter.fontMetrics().boundingRect("PRIVATE").adjusted(-5, -2, 5, 2)
+            badge.moveTopLeft(image_rect.topLeft() + QPoint(4, 4))
+            painter.fillRect(badge, QColor(theme_runtime.color('ACCENT')))
+            painter.setPen(QColor(theme_runtime.color('ON_ACCENT')))
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, "PRIVATE")
+        title_rect = option.rect.adjusted(92, 12, -8, -30) if is_list else option.rect.adjusted(8, 142, -8, -8)
         font.setPixelSize(12)
         font.setBold(True)
         painter.setFont(font)
@@ -7867,15 +8018,65 @@ class _GameItemDelegate(QStyledItemDelegate):
             font.setBold(False)
             painter.setFont(font)
             painter.setPen(QColor(theme_runtime.color('MUTED')))
+            details = f"Place ID: {game.place_id}" + ("   Private server" if private_server else "")
             painter.drawText(option.rect.adjusted(92, 58, -8, -8), Qt.AlignmentFlag.AlignLeft |
-                             Qt.AlignmentFlag.AlignTop, f"Place ID: {game.place_id}")
+                             Qt.AlignmentFlag.AlignTop, details)
         painter.restore()
+
+
+class _AddFavoriteDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.place_id = ""
+        self.private_server = ""
+        self.setWindowTitle("Add Favorite Game")
+        self.setFixedWidth(380)
+        theme_runtime.bind_style(self, theme_styles.DIALOG)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(8)
+        lay.addWidget(QLabel("Place ID"))
+        self._place = QLineEdit()
+        self._place.setPlaceholderText("e.g. 920587237")
+        self._place.setMaxLength(20)
+        lay.addWidget(self._place)
+        lay.addWidget(QLabel("Private Server Link (Optional)"))
+        self._private = QLineEdit()
+        self._private.setPlaceholderText("VIP Link or Link Code")
+        lay.addWidget(self._private)
+        self._error = QLabel("")
+        theme_runtime.bind_style(self._error, 'color: @RAM_WARNING@; font-size: 11px;')
+        self._error.hide()
+        lay.addWidget(self._error)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        add = QPushButton("Add Favorite")
+        add.setDefault(True)
+        add.clicked.connect(self._accept)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(add)
+        buttons.addWidget(cancel)
+        lay.addLayout(buttons)
+        self._place.setFocus()
+
+    def _accept(self):
+        place_id = self._place.text().strip()
+        if not favorites_mod.is_valid_place_id(place_id):
+            self._error.setText("Enter a numeric Place ID.")
+            self._error.show()
+            self._place.setFocus()
+            return
+        self.place_id = place_id
+        self.private_server = self._private.text().strip()
+        self.accept()
 
 
 class _GamesSelectorDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.selected_place_id = ""
+        self.selected_private_server = ""
         self._generation = 0
         self._requests = []
         self._pages = []
@@ -7886,15 +8087,21 @@ class _GamesSelectorDialog(QDialog):
         self._closed = False
         self._items = {}
         self._images = {}
+        self._fav_generation = 0
+        self._fav_request = None
+        self._fav_images = {}
+        self._fav_games = []
         self._session_id = str(uuid.uuid4())
         self._bridge = _GamesSelectorBridge()
         self._bridge.loaded.connect(self._on_loaded, Qt.ConnectionType.QueuedConnection)
         self._bridge.thumbnail.connect(self._on_thumbnail, Qt.ConnectionType.QueuedConnection)
+        self._bridge.favorites_loaded.connect(self._on_favorites_loaded, Qt.ConnectionType.QueuedConnection)
+        self._bridge.favorite_thumbnail.connect(self._on_favorite_thumbnail, Qt.ConnectionType.QueuedConnection)
         self.setWindowTitle("Games Selector")
         if parent is not None:
             self.setWindowIcon(parent.windowIcon())
-        self.resize(660, 560)
-        self.setMinimumSize(440, 360)
+        self.resize(660, 580)
+        self.setMinimumSize(440, 380)
         theme_runtime.bind_style(self, theme_styles.DIALOG + f"""
             QListWidget {{ background: {theme_styles.PANEL}; border: 1px solid {theme_styles.LINE}; color: {theme_styles.TEXT}; }}
             QListWidget::item {{ border: 1px solid transparent; }}
@@ -7902,11 +8109,22 @@ class _GamesSelectorDialog(QDialog):
             QListWidget::item:selected {{ background: {theme_styles.SELECT}; border-color: {theme_styles.FG_ACCENT}; }}
             QPushButton:disabled {{ color: {theme_styles.MUTED}; }}
             QPushButton:focus, QLineEdit:focus {{ border-color: {theme_styles.FG_ACCENT}; }}
+            QTabWidget::pane {{ border: 0; }}
+            QTabBar::tab {{ background: {theme_styles.INPUT}; color: {theme_styles.MUTED}; border: 1px solid {theme_styles.LINE}; border-bottom: none; min-width: 80px; min-height: 24px; padding: 2px 10px; }}
+            QTabBar::tab:selected {{ background: {theme_styles.SELECT}; color: {theme_styles.TEXT}; }}
             """)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
-        layout.addWidget(QLabel("Search games"))
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs, 1)
+
+        # browse tab
+        browse = QWidget()
+        browse_lay = QVBoxLayout(browse)
+        browse_lay.setContentsMargins(0, 10, 0, 0)
+        browse_lay.setSpacing(10)
+        browse_lay.addWidget(QLabel("Search games"))
         search_row = QHBoxLayout()
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search Roblox games...")
@@ -7914,33 +8132,62 @@ class _GamesSelectorDialog(QDialog):
         self.search.setMaxLength(100)
         self.search.setClearButtonEnabled(True)
         self.search_button = QPushButton("Search")
-        self.list_view = QCheckBox("List View")
         search_row.addWidget(self.search, 1)
-        search_row.addWidget(self.list_view)
         search_row.addWidget(self.search_button)
-        layout.addLayout(search_row)
+        browse_lay.addLayout(search_row)
         self.status = QLabel("Loading popular games...")
         self.status.setWordWrap(True)
         theme_runtime.bind_style(self.status, f'color: {theme_styles.MUTED};')
-        layout.addWidget(self.status)
-        self.games = QListWidget()
-        self.games.setAccessibleName("Game search results")
-        self.games.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.games.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.games.setSpacing(4)
-        self.games.setMovement(QListWidget.Movement.Static)
-        self.games.setResizeMode(QListWidget.ResizeMode.Adjust)
-        self.games.setUniformItemSizes(True)
-        self.games.setItemDelegate(_GameItemDelegate(self))
-        layout.addWidget(self.games, 1)
-        buttons = QHBoxLayout()
+        browse_lay.addWidget(self.status)
+        self.games = self._make_game_list("Game search results")
+        self.games.setItemDelegate(_GameItemDelegate(self, self.games, "_images"))
+        browse_lay.addWidget(self.games, 1)
+        nav = QHBoxLayout()
         self.previous = QPushButton("Previous")
         self.next = QPushButton("Next")
         self.page_label = QLabel("Page 1")
         theme_runtime.bind_style(self.page_label, f'color: {theme_styles.MUTED};')
-        buttons.addWidget(self.previous)
-        buttons.addWidget(self.page_label)
-        buttons.addWidget(self.next)
+        nav.addWidget(self.previous)
+        nav.addWidget(self.page_label)
+        nav.addWidget(self.next)
+        nav.addStretch(1)
+        browse_lay.addLayout(nav)
+        self.tabs.addTab(browse, "Browse")
+
+        # favorites tab
+        favorites_page = QWidget()
+        fav_lay = QVBoxLayout(favorites_page)
+        fav_lay.setContentsMargins(0, 10, 0, 0)
+        fav_lay.setSpacing(10)
+        fav_header = QHBoxLayout()
+        self.favorites_status = QLabel("")
+        self.favorites_status.setWordWrap(True)
+        theme_runtime.bind_style(self.favorites_status, f'color: {theme_styles.MUTED};')
+        fav_header.addWidget(self.favorites_status, 1)
+        # same look as Add Account, a tool button so a mouse click does not leave a focus outline
+        self.add_favorite_button = QToolButton()
+        self.add_favorite_button.setText("Add Favorite Game")
+        theme_runtime.bind_icon(self.add_favorite_button, "plus")
+        self.add_favorite_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        theme_runtime.bind_style(self.add_favorite_button, f"""
+            QToolButton {{
+                background: {theme_styles.INPUT}; border: 1px solid {theme_styles.LINE};
+                min-height: 28px; font-size: 12px; font-weight: 400; padding: 3px 8px;
+                color: {theme_styles.TEXT};
+            }}
+            QToolButton:hover {{ background: {theme_styles.SELECT}; }}
+            QToolButton:pressed {{ background: {theme_styles.SELECT}; }}
+            """)
+        fav_header.addWidget(self.add_favorite_button)
+        fav_lay.addLayout(fav_header)
+        self.favorites = self._make_game_list("Favorite games")
+        self.favorites.setItemDelegate(_GameItemDelegate(self, self.favorites, "_fav_images"))
+        fav_lay.addWidget(self.favorites, 1)
+        self.tabs.addTab(favorites_page, "Favorites")
+
+        buttons = QHBoxLayout()
+        self.list_view = QCheckBox("List View")
+        buttons.addWidget(self.list_view)
         buttons.addStretch(1)
         close = QPushButton("Close")
         close.clicked.connect(self.reject)
@@ -7950,6 +8197,7 @@ class _GamesSelectorDialog(QDialog):
         ui_kit.set_variant(self.apply, "primary")
         buttons.addWidget(self.apply)
         layout.addLayout(buttons)
+
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(350)
@@ -7960,16 +8208,44 @@ class _GamesSelectorDialog(QDialog):
         self.previous.clicked.connect(lambda: self._go_to_page(self._page_index - 1))
         self.next.clicked.connect(lambda: self._go_to_page(self._page_index + 1))
         self.list_view.toggled.connect(self._render_page)
-        self.games.itemSelectionChanged.connect(self._selection_changed)
-        self.games.itemDoubleClicked.connect(self._apply_item)
+        self.list_view.toggled.connect(self._render_favorites)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        self.add_favorite_button.clicked.connect(self._on_add_favorite)
+        for game_list in (self.games, self.favorites):
+            game_list.itemSelectionChanged.connect(self._selection_changed)
+            game_list.itemDoubleClicked.connect(self._apply_item)
+            game_list.customContextMenuRequested.connect(
+                lambda pos, view=game_list: self._on_game_context_menu(view, pos))
         self.apply.clicked.connect(self._apply)
         # Enter in the search box always searches rather than accepting a game.
         for button in (self.search_button, self.previous, self.next, close, self.apply):
             button.setAutoDefault(False)
         self._render_page()
+        self._render_favorites_from_saved()
         self._update_navigation()
         self.search.setFocus()
         QTimer.singleShot(0, self, self._load_games)
+        QTimer.singleShot(0, self, self._load_favorites)
+
+    def _make_game_list(self, name):
+        game_list = QListWidget()
+        game_list.setAccessibleName(name)
+        game_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        game_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        game_list.setSpacing(4)
+        game_list.setMovement(QListWidget.Movement.Static)
+        game_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        game_list.setUniformItemSizes(True)
+        game_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        return game_list
+
+    def _current_list(self):
+        return self.favorites if self.tabs.currentIndex() == 1 else self.games
+
+    def _on_tab_changed(self, index):
+        # qt hands focus to the next widget when a tab hides it, which outlined the add button
+        (self.favorites if index == 1 else self.search).setFocus()
+        self._selection_changed()
 
     def _cancel_requests(self):
         self._generation += 1
@@ -7984,7 +8260,7 @@ class _GamesSelectorDialog(QDialog):
         self._page_index = 0
         self.games.clear()
         self._items.clear()
-        self.apply.setEnabled(False)
+        self._selection_changed()
 
     def _search_changed(self):
         self._clear_results()
@@ -8034,7 +8310,7 @@ class _GamesSelectorDialog(QDialog):
         self._loading = True
         self.search_button.setEnabled(False)
         self.games.setEnabled(False)
-        self.apply.setEnabled(False)
+        self._selection_changed()
         self._update_navigation()
         self.status.setText(f"Loading page {index + 1}..." if self._query else "Loading popular games...")
         generation = self._generation
@@ -8065,25 +8341,35 @@ class _GamesSelectorDialog(QDialog):
         self._update_navigation()
         self._show_result_status()
 
+    def _apply_view_mode(self, game_list):
+        is_list = self.list_view.isChecked()
+        game_list.setViewMode(QListWidget.ViewMode.ListMode if is_list else QListWidget.ViewMode.IconMode)
+        game_list.setWrapping(not is_list)
+        game_list.setGridSize(QSize() if is_list else QSize(146, 190))
+        game_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        game_list.verticalScrollBar().setSingleStep(40)
+        return QSize(0, 88) if is_list else QSize(146, 190)
+
+    def _add_game_item(self, game_list, game, private_server=""):
+        item = QListWidgetItem()
+        item.setData(Qt.ItemDataRole.UserRole, game)
+        item.setData(_PRIVATE_SERVER_ROLE, private_server)
+        label = f"{game.title}, Place ID {game.place_id}" + (", private server" if private_server else "")
+        item.setData(Qt.ItemDataRole.AccessibleTextRole, label)
+        item.setToolTip(f"{game.title}\nPlace ID: {game.place_id}" + ("\nPrivate server" if private_server else ""))
+        game_list.addItem(item)
+        return item
+
     def _render_page(self):
         selected = self.games.selectedItems()
         selected_id = selected[0].data(Qt.ItemDataRole.UserRole).universe_id if selected else ""
         self.games.clear()
         self._items.clear()
-        is_list = self.list_view.isChecked()
-        self.games.setViewMode(QListWidget.ViewMode.ListMode if is_list else QListWidget.ViewMode.IconMode)
-        self.games.setWrapping(not is_list)
-        self.games.setGridSize(QSize() if is_list else QSize(146, 190))
-        self.games.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.games.verticalScrollBar().setSingleStep(40)
+        size = self._apply_view_mode(self.games)
         games = self._pages[self._page_index]["games"] if self._pages else []
         for game in games:
-            item = QListWidgetItem()
-            item.setData(Qt.ItemDataRole.UserRole, game)
-            item.setData(Qt.ItemDataRole.AccessibleTextRole, f"{game.title}, Place ID {game.place_id}")
-            item.setSizeHint(QSize(0, 88) if is_list else QSize(146, 190))
-            item.setToolTip(f"{game.title}\nPlace ID: {game.place_id}")
-            self.games.addItem(item)
+            item = self._add_game_item(self.games, game)
+            item.setSizeHint(size)
             self._items[game.universe_id] = item
             if game.universe_id == selected_id:
                 self.games.setCurrentItem(item)
@@ -8105,23 +8391,144 @@ class _GamesSelectorDialog(QDialog):
             self._images[universe_id] = pixmap
             self.games.viewport().update(self.games.visualItemRect(item))
 
-    def _selection_changed(self):
-        self.apply.setEnabled(not self._loading and bool(self.games.selectedItems()))
+    # favorites
+
+    def _render_favorites_from_saved(self):
+        # show saved names straight away, roblox details fill in after
+        self._fav_games = [
+            (game_selector_mod.Game(
+                str(entry.get("universe_id") or "") or f"place:{entry['place_id']}",
+                str(entry["place_id"]), str(entry.get("name") or f"Place {entry['place_id']}"),
+            ), str(entry.get("private_server", "") or ""))
+            for entry in favorites_mod.load_favorites()
+        ]
+        self._render_favorites()
+
+    def _render_favorites(self, select=None):
+        selected = self.favorites.selectedItems()
+        if select is None and selected:
+            select = (selected[0].data(Qt.ItemDataRole.UserRole).place_id, selected[0].data(_PRIVATE_SERVER_ROLE))
+        self.favorites.clear()
+        size = self._apply_view_mode(self.favorites)
+        for game, private_server in self._fav_games:
+            item = self._add_game_item(self.favorites, game, private_server)
+            item.setSizeHint(size)
+            if select == (game.place_id, private_server):
+                self.favorites.setCurrentItem(item)
+        count = len(self._fav_games)
+        self.favorites_status.setText(
+            f"{count} favorite game{'s' if count != 1 else ''}." if count else
+            "No favorites yet. Use Add Favorite Game, or right-click a game in Browse."
+        )
+        self._selection_changed()
+
+    def _load_favorites(self, select=None):
+        if self._closed:
+            return
+        self._render_favorites_from_saved()
+        if select is not None:
+            self._render_favorites(select)
+        if self._fav_request is not None:
+            self._fav_request.set()
+        self._fav_generation += 1
+        generation, bridge = self._fav_generation, self._bridge
+        entries = favorites_mod.load_favorites()
+        if not entries:
+            self._fav_request = None
+            return
+        self._fav_request = game_selector_mod.start_favorites(
+            entries,
+            lambda games: bridge.favorites_loaded.emit(generation, (entries, games)),
+            lambda universe, image: bridge.favorite_thumbnail.emit(generation, universe, image),
+        )
+
+    def _on_favorites_loaded(self, generation, payload):
+        if self._closed or generation != self._fav_generation:
+            return
+        entries, games = payload
+        resolved = []
+        for entry, game in zip(entries, games):
+            private_server = str(entry.get("private_server", "") or "")
+            resolved.append((game, private_server))
+            if not game.universe_id.startswith("place:"):
+                favorites_mod.update_favorite_details(game.place_id, private_server, game.title, game.universe_id)
+        self._fav_games = resolved
+        self._render_favorites()
+
+    def _on_favorite_thumbnail(self, generation, universe_id, image):
+        if self._closed or generation != self._fav_generation:
+            return
+        pixmap = QPixmap()
+        if pixmap.loadFromData(image):
+            self._fav_images[universe_id] = pixmap
+            self.favorites.viewport().update()
+
+    def _on_add_favorite(self):
+        dialog = _AddFavoriteDialog(self)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            favorites_mod.add_favorite(dialog.place_id, "", dialog.private_server)
+            print(f"[SUCCESS] Added favorite Place {dialog.place_id}")
+            self.tabs.setCurrentIndex(1)
+            self._load_favorites(select=(dialog.place_id, dialog.private_server))
+        finally:
+            dialog.deleteLater()
+
+    def _on_game_context_menu(self, game_list, pos):
+        item = game_list.itemAt(pos)
+        if item is None:
+            return
+        game_list.setCurrentItem(item)
+        game = item.data(Qt.ItemDataRole.UserRole)
+        private_server = item.data(_PRIVATE_SERVER_ROLE) or ""
+        menu = QMenu(self)
+        act_copy = menu.addAction("Copy PlaceID")
+        act_add = act_remove = None
+        if game_list is self.favorites:
+            act_remove = menu.addAction("Remove from Favorites")
+        else:
+            act_add = menu.addAction("Add to Favorites")
+        chosen = self._exec_menu(menu, game_list.viewport().mapToGlobal(pos))
+        if chosen is act_copy:
+            QApplication.clipboard().setText(game.place_id)
+        elif act_add is not None and chosen is act_add:
+            favorites_mod.add_favorite(game.place_id, game.title, "", game.universe_id)
+            if game.universe_id in self._images:
+                self._fav_images[game.universe_id] = self._images[game.universe_id]
+            print(f"[SUCCESS] Added favorite: {game.title} (Place {game.place_id})")
+            self._load_favorites()
+        elif act_remove is not None and chosen is act_remove:
+            favorites_mod.remove_favorite(game.place_id, private_server)
+            self._load_favorites()
+
+    def _exec_menu(self, menu, global_pos):
+        # separate so tests can pick an action without a blocking menu
+        return menu.exec(global_pos)
+
+    def _selection_changed(self, *_):
+        game_list = self._current_list()
+        busy = self._loading and game_list is self.games
+        self.apply.setEnabled(not busy and bool(game_list.selectedItems()))
 
     def _apply(self):
-        selected = self.games.selectedItems()
+        selected = self._current_list().selectedItems()
         if selected:
             self._apply_item(selected[0])
 
     def _apply_item(self, item):
-        if not self._loading and not self._closed:
-            self.selected_place_id = item.data(Qt.ItemDataRole.UserRole).place_id
-            self.accept()
+        if self._closed or (self._loading and item.listWidget() is self.games):
+            return
+        self.selected_place_id = item.data(Qt.ItemDataRole.UserRole).place_id
+        self.selected_private_server = item.data(_PRIVATE_SERVER_ROLE) or ""
+        self.accept()
 
     def done(self, result):
         self._closed = True
         self._search_timer.stop()
         self._cancel_requests()
+        if self._fav_request is not None:
+            self._fav_request.set()
         super().done(result)
 
 
@@ -8172,7 +8579,6 @@ class _AccountCreatorDialog(QDialog):
             QTabWidget::pane {{ background: {theme_styles.PANEL}; border: 1px solid {theme_styles.LINE}; }}
             QTabBar::tab {{ background: {theme_styles.INPUT}; color: {theme_styles.MUTED}; border: 1px solid {theme_styles.LINE}; border-bottom: none; min-width: 80px; min-height: 32px; padding: 2px 10px; }}
             QTabBar::tab:selected {{ background: {theme_styles.SELECT}; color: {theme_styles.TEXT}; }}
-            QSpinBox {{ background: {theme_styles.INPUT}; color: {theme_styles.TEXT}; border: 1px solid {theme_styles.LINE}; min-height: 32px; padding: 2px 6px; }}
             """)
 
         lay = QVBoxLayout(self)
@@ -8596,6 +9002,13 @@ class _AutoRejoinAddWindow(QDialog):
         right.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         _LBL = f'color: {theme_styles.MUTED}; font-size: 13px;'
+
+        def _muted_label(text: str) -> QLabel:
+            # needs bind_style so the theme tokens get filled in
+            label = QLabel(text)
+            theme_runtime.bind_style(label, _LBL)
+            return label
+
         _INP = (
             f'QLineEdit {{ background: {theme_styles.INPUT}; border: 1px solid {theme_styles.LINE}; color: {theme_styles.TEXT}; padding: 0 10px; min-height: 32px; font-size: 13px; }}'
         )
@@ -8629,7 +9042,7 @@ class _AutoRejoinAddWindow(QDialog):
         place_fields = QVBoxLayout(self._place_fields)
         place_fields.setContentsMargins(0, 0, 0, 0)
         place_fields.setSpacing(6)
-        place_label = QLabel("Place ID", styleSheet=_LBL)
+        place_label = _muted_label("Place ID")
         place_fields.addWidget(place_label)
         self._place = QLineEdit()
         self._place.setPlaceholderText("e.g. 8562822414")
@@ -8637,7 +9050,7 @@ class _AutoRejoinAddWindow(QDialog):
         place_label.setBuddy(self._place)
         place_fields.addWidget(self._place)
 
-        private_label = QLabel("Private server link or code (optional)", styleSheet=_LBL)
+        private_label = _muted_label("Private server link or code (optional)")
         place_fields.addWidget(private_label)
         self._ps = QLineEdit()
         self._ps.setPlaceholderText("optional")
@@ -8645,7 +9058,7 @@ class _AutoRejoinAddWindow(QDialog):
         private_label.setBuddy(self._ps)
         place_fields.addWidget(self._ps)
 
-        job_label = QLabel("Job ID (optional)", styleSheet=_LBL)
+        job_label = _muted_label("Job ID (optional)")
         place_fields.addWidget(job_label)
         self._job = QLineEdit()
         self._job.setPlaceholderText("optional")
@@ -8658,7 +9071,7 @@ class _AutoRejoinAddWindow(QDialog):
         user_fields = QVBoxLayout(self._user_fields)
         user_fields.setContentsMargins(0, 0, 0, 0)
         user_fields.setSpacing(6)
-        user_label = QLabel("Roblox username or user ID", styleSheet=_LBL)
+        user_label = _muted_label("Roblox username or user ID")
         user_fields.addWidget(user_label)
         self._target_user = QLineEdit()
         self._target_user.setMaxLength(20)
@@ -8679,7 +9092,7 @@ class _AutoRejoinAddWindow(QDialog):
         row1 = QHBoxLayout()
         row1.setSpacing(12)
         interval_column = QVBoxLayout()
-        interval_label = QLabel("Check every", styleSheet=_LBL)
+        interval_label = _muted_label("Check every")
         interval_column.addWidget(interval_label)
         self._interval = QSpinBox()
         self._interval.setRange(5, 300)
@@ -8693,7 +9106,7 @@ class _AutoRejoinAddWindow(QDialog):
         row1.addLayout(interval_column, 1)
 
         retries_column = QVBoxLayout()
-        retries_label = QLabel("Maximum retries", styleSheet=_LBL)
+        retries_label = _muted_label("Maximum retries")
         retries_column.addWidget(retries_label)
         self._retries = QSpinBox()
         self._retries.setRange(1, 50)
@@ -9103,6 +9516,8 @@ class _PasswordDialog(QDialog):
         self._opener = opener
         self.manager = None
         self.failure = None
+        # Set when the user picks a recovery action: True = other folder, False = wiped.
+        self.recovery_switch_profile: bool | None = None
         self.setWindowTitle("PurpleMulti")
         self.setFixedWidth(380)
         theme_runtime.bind_style(self, theme_styles.DIALOG)
@@ -9114,9 +9529,17 @@ class _PasswordDialog(QDialog):
         self.form = _UnlockForm("Unlock PurpleMulti", "Enter your password to open your accounts.")
         self.form.submitted.connect(self._try_password)
         lay.addWidget(self.form)
+        buttons = QHBoxLayout()
+        forgot_btn = ui_kit.set_variant(QPushButton("Forgot your password?"), "ghost")
+        forgot_btn.setAutoDefault(False)
+        forgot_btn.clicked.connect(self._show_password_help)
+        buttons.addWidget(forgot_btn)
+        buttons.addStretch(1)
         quit_btn = ui_kit.set_variant(QPushButton("Quit"), "ghost")
+        quit_btn.setAutoDefault(False)
         quit_btn.clicked.connect(self.reject)
-        lay.addWidget(quit_btn, 0, Qt.AlignmentFlag.AlignHCenter)
+        buttons.addWidget(quit_btn)
+        lay.addLayout(buttons)
 
     def _try_password(self, password: str) -> None:
         try:
@@ -9130,6 +9553,95 @@ class _PasswordDialog(QDialog):
             self.failure = exc
         self.accept()
 
+    def _show_password_help(self) -> None:
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Forgot your password?")
+        dialog.setText("Unfortunately, there is no password recovery.")
+        dialog.setInformativeText(
+            "Choose another data folder to keep this profile intact, or wipe this profile "
+            "to start over. Wiping permanently deletes its saved accounts and settings."
+        )
+        choose = dialog.addButton("Choose Data Folder", QMessageBox.ButtonRole.ActionRole)
+        wipe = dialog.addButton("Wipe Data", QMessageBox.ButtonRole.DestructiveRole)
+        ui_kit.set_variant(wipe, "danger")
+        dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        dialog.exec()
+        if dialog.clickedButton() == choose:
+            self._choose_recovery_folder()
+        elif dialog.clickedButton() == wipe:
+            self._wipe_locked_profile()
+
+    def _choose_recovery_folder(self) -> None:
+        current = Path(get_data_dir()).resolve()
+        folder = QFileDialog.getExistingDirectory(self, "Choose Data Folder", str(current))
+        if not folder:
+            return
+        try:
+            if Path(folder).resolve() == current:
+                raise ValueError("Choose a different data folder.")
+            set_preferred_data_dir(folder)
+        except (OSError, ValueError) as exc:
+            _show_error(self, "Could Not Set Data Folder", str(exc))
+            return
+        self.recovery_switch_profile = True
+        self.reject()
+
+    def _wipe_locked_profile(self) -> None:
+        folder = Path(get_data_dir()).resolve()
+        confirm = QMessageBox(self)
+        confirm.setIcon(QMessageBox.Icon.Warning)
+        confirm.setWindowTitle("Permanently Wipe PurpleMulti Data?")
+        confirm.setTextFormat(Qt.TextFormat.PlainText)
+        confirm.setText(
+            f"Permanently delete PurpleMulti's saved accounts, settings, and files in this folder?\n\n{folder}"
+        )
+        wipe = confirm.addButton("Wipe Data", QMessageBox.ButtonRole.DestructiveRole)
+        ui_kit.set_variant(wipe, "danger")
+        confirm.addButton(QMessageBox.StandardButton.Cancel)
+        confirm.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        confirm.exec()
+        if confirm.clickedButton() != wipe:
+            return
+        try:
+            _wipe_password_profile(folder)
+        except OSError as exc:
+            _show_error(self, "Could Not Wipe Data", str(exc))
+            return
+        self.recovery_switch_profile = False
+        self.reject()
+
+
+def _wipe_password_profile(folder: Path) -> None:
+    logs = folder / "logs"
+    with diagnostics.release_session_log_for_wipe(str(logs)):
+        if logs.is_symlink():
+            logs.unlink()
+        elif logs.is_junction():
+            logs.rmdir()
+        elif logs.is_dir():
+            shutil.rmtree(logs)
+
+    for name in (
+        "saved_accounts.json", "saved_accounts.json.bak", "ui_settings.json",
+        "groups.json", "favorites.json", "recent_games.json", "auto_rejoin.json",
+        "RobloxSettings.json", "handle64.exe",
+    ):
+        path = folder / name
+        path.unlink(missing_ok=True)
+        path.with_name(name + ".corrupt").unlink(missing_ok=True)
+
+    for name in ("themes", "avatar_cache", "Chromium", "crash_logs"):
+        path = folder / name
+        if path.is_symlink():
+            path.unlink()
+        elif path.is_junction():
+            path.rmdir()
+        elif path.is_dir():
+            shutil.rmtree(path)
+
+    (folder / "encryption_config.json.corrupt").unlink(missing_ok=True)
+    (folder / "encryption_config.json").unlink(missing_ok=True)
 
 def _show_account_recovery_warning(manager):
     source = manager.accounts_recovery_source
@@ -9143,11 +9655,32 @@ def _show_account_recovery_warning(manager):
         )
 
 
+def _restart_after_data_change(*, switch_profile: bool) -> int:
+    command = [sys.executable]
+    environment = os.environ.copy()
+    if switch_profile:
+        environment.pop(DATA_DIR_ENV, None)
+    else:
+        environment[DATA_DIR_ENV] = get_data_dir()
+    if getattr(sys, "frozen", False):
+        environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    else:
+        command.append(os.path.abspath(sys.argv[0]))
+    command.extend(sys.argv[1:])
+    try:
+        subprocess.Popen(command, env=environment)
+    except OSError as exc:
+        diagnostics.show_native_error("Could Not Restart RAM", f"Open RAM again to continue.\n\n{exc}")
+        return 1
+    return 0
+
+
 def main(icon_path: str | None = None, *, smoke_test: bool = False) -> int:
     # QApplication MUST exist before any QWidget / QDialog is created.
     # Create it first, before setup_encryption() and before _PasswordDialog.
     diagnostics.set_startup_stage("creating QApplication")
     app = QApplication.instance() or QApplication(sys.argv)
+    splash.status("Starting the interface", 0.2)
     app.setApplicationName("PurpleMulti")
     app.setFont(QFont("Segoe UI", 10))
     apply_palette(app)
@@ -9157,13 +9690,13 @@ def main(icon_path: str | None = None, *, smoke_test: bool = False) -> int:
             lambda theme: motion_filter.set_tint(theme.colors['TEXT'])
         )
     diagnostics.set_startup_stage("QApplication ready")
-    splash.status("Starting", 0.2)
 
     password = None
     opened_manager = None
     opening_failure = None
     try:
         diagnostics.set_startup_stage("loading encryption settings")
+        splash.status("Loading settings", 0.35)
         data_folder = get_data_dir()
         os.makedirs(data_folder, exist_ok=True)
         enc_cfg = EncryptionConfig(os.path.join(data_folder, "encryption_config.json"))
@@ -9172,7 +9705,12 @@ def main(icon_path: str | None = None, *, smoke_test: bool = False) -> int:
                 and enc_cfg.get_encryption_method() == "password"):
             splash.pause()
             dlg = _PasswordDialog(lambda value: RobloxAccountManager(password=value))
-            if dlg.exec() != QDialog.DialogCode.Accepted:
+            result = dlg.exec()
+            if dlg.recovery_switch_profile is not None:
+                splash.dismiss()
+                return _restart_after_data_change(switch_profile=dlg.recovery_switch_profile)
+            if result != QDialog.DialogCode.Accepted:
+                splash.dismiss()
                 return 1
             opened_manager, opening_failure = dlg.manager, dlg.failure
             splash.resume()
@@ -9278,7 +9816,7 @@ def main(icon_path: str | None = None, *, smoke_test: bool = False) -> int:
 
     try:
         diagnostics.set_startup_stage("creating main window")
-        splash.status("Building the interface", 0.8)
+        splash.status("Building the interface", 0.75)
         window = AccountManagerUIQt(manager, icon_path=icon_path)
         app.aboutToQuit.connect(window._perform_shutdown_cleanup)
     except Exception as exc:
@@ -9303,7 +9841,11 @@ def main(icon_path: str | None = None, *, smoke_test: bool = False) -> int:
         splash.status("Ready", 1.0)
         splash.reveal(window, on_ready=window._restore_multi_roblox)
     diagnostics.mark_ui_ready()
-    return app.exec()
+    exit_code = app.exec()
+    if app.property("restart_for_data_folder"):
+        app.setProperty("restart_for_data_folder", False)
+        return _restart_after_data_change(switch_profile=True)
+    return exit_code
 
 
 if __name__ == "__main__":

@@ -70,8 +70,14 @@ Pour lancer depuis les sources sans installer : **`Lancer PurpleMulti.cmd`**.
 
 Les données sont dans `%LOCALAPPDATA%\PurpleMulti`, hors du dépôt : comptes
 chiffrés et leur sauvegarde, réglages, groupes, jeux récents, cache d'avatars,
-journaux. Un autre dossier peut être choisi avec `--data-dir "D:\Profils\Alt"`
-ou la variable `RAM_DATA_DIR`.
+journaux. Pour un autre profil, choisis son dossier dans **Settings > Misc >
+Data** (l'app redémarre dessus, un dossier vide démarre un nouveau profil) et
+reviens avec **Use LocalAppData**. Pour un seul lancement, `--data-dir
+"D:\Profils\Alt"` ou la variable `RAM_DATA_DIR` passent avant ce choix.
+
+En cas d'oubli du mot de passe, la fenêtre de connexion propose d'ouvrir un
+autre dossier de données ou d'effacer le profil verrouillé. Le mot de passe ne
+peut pas être récupéré.
 
 Le cookie `.ROBLOSECURITY` d'un compte équivaut à une session ouverte : qui le
 possède contrôle le compte. Il n'est envoyé qu'à Roblox. L'app n'a ni

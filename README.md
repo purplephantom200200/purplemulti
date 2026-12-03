@@ -63,8 +63,13 @@ To run from source without installing, double-click **`Lancer PurpleMulti.cmd`**
 
 Data lives in `%LOCALAPPDATA%\PurpleMulti`, outside the repository: encrypted
 accounts and their backup, settings, groups, recent games, avatar cache and
-logs. Pick another folder with `--data-dir "D:\Profiles\Alt"` or the
-`RAM_DATA_DIR` variable.
+logs. To use another profile, pick its folder in **Settings > Misc > Data**
+(the app restarts into it, an empty folder starts a new profile) and go back
+with **Use LocalAppData**. For a single launch, `--data-dir "D:\Profiles\Alt"`
+or the `RAM_DATA_DIR` variable take precedence over that choice.
+
+If you forget the password, the sign-in window offers to open another data
+folder or to wipe the locked profile. There is no way to recover the password.
 
 An account's `.ROBLOSECURITY` cookie works like a signed-in session: whoever
 has it controls the account. It is only sent to Roblox. The app has no

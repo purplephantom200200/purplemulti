@@ -140,14 +140,8 @@ def _batch_launch_result(
     total: int,
     success_count: int,
     failures: list[tuple[str, OperationResult]],
-    successful_launches: list[tuple[str, OperationResult]] = (),
 ) -> OperationResult:
     failures = list(failures)
-    for username, launch in successful_launches:
-        checked = launch_monitor.check_launched_client(launch, username)
-        if not checked:
-            success_count -= 1
-            failures.append((username, checked))
     summary = f"{action} {success_count}/{total} accounts."
     if not failures:
         return OperationResult.success(summary)
@@ -232,7 +226,6 @@ def join_place_all(manager, usernames: list[str], place_id: str, private_server_
     def _worker():
         success = 0
         failures: list[tuple[str, OperationResult]] = []
-        successful_launches: list[tuple[str, OperationResult]] = []
         for index, u in enumerate(usernames):
             try:
                 result = ensure_result(manager.launch_roblox(
@@ -243,7 +236,6 @@ def join_place_all(manager, usernames: list[str], place_id: str, private_server_
                 ))
                 if result:
                     success += 1
-                    successful_launches.append((u, result))
                 else:
                     failures.append((u, result))
                 print(f"[{'SUCCESS' if result else 'ERROR'}] join_place_all {u}: {'OK' if result else 'FAIL'}")
@@ -264,7 +256,6 @@ def join_place_all(manager, usernames: list[str], place_id: str, private_server_
             len(usernames),
             success,
             failures,
-            successful_launches,
         )
         print(f"[INFO] join_place_all done: {result.message}")
         on_done(bool(result), result)
@@ -421,7 +412,6 @@ def launch_home(manager, username: str | list[str], on_done: Callable[[bool, str
 
         success = 0
         failures: list[tuple[str, OperationResult]] = []
-        successful_launches: list[tuple[str, OperationResult]] = []
         for index, account in enumerate(usernames):
             try:
                 result = ensure_result(
@@ -438,7 +428,6 @@ def launch_home(manager, username: str | list[str], on_done: Callable[[bool, str
                 )
                 if result:
                     success += 1
-                    successful_launches.append((account, result))
                 else:
                     failures.append((account, result))
                 print(
@@ -469,7 +458,6 @@ def launch_home(manager, username: str | list[str], on_done: Callable[[bool, str
             len(usernames),
             success,
             failures,
-            successful_launches,
         )
         print(f"[INFO] launch_home done: {result.message}")
         on_done(bool(result), result)
@@ -546,7 +534,6 @@ def join_user(manager, usernames: list[str] | str, target_username: str, on_done
 
             success = 0
             failures: list[tuple[str, OperationResult]] = []
-            successful_launches: list[tuple[str, OperationResult]] = []
             launch_delay = get_launch_delay_seconds(S)
             for index, u in enumerate(usernames):
                 try:
@@ -558,7 +545,6 @@ def join_user(manager, usernames: list[str] | str, target_username: str, on_done
                     ))
                     if result:
                         success += 1
-                        successful_launches.append((u, result))
                     else:
                         failures.append((u, result))
                     print(f"[{'SUCCESS' if result else 'ERROR'}] join_user {u}: {'OK' if result else 'FAIL'}")
@@ -580,7 +566,6 @@ def join_user(manager, usernames: list[str] | str, target_username: str, on_done
                 len(usernames),
                 success,
                 failures,
-                successful_launches,
             )
             print(f"[INFO] join_user done: {result.message}")
             on_done(bool(result), result)
@@ -604,7 +589,6 @@ def join_job_id(manager, usernames: list[str] | str, place_id: str, job_id: str,
     def _worker():
         success = 0
         failures: list[tuple[str, OperationResult]] = []
-        successful_launches: list[tuple[str, OperationResult]] = []
         for index, u in enumerate(usernames):
             try:
                 result = ensure_result(manager.launch_roblox(
@@ -615,7 +599,6 @@ def join_job_id(manager, usernames: list[str] | str, place_id: str, job_id: str,
                 ))
                 if result:
                     success += 1
-                    successful_launches.append((u, result))
                 else:
                     failures.append((u, result))
                 print(f"[{'SUCCESS' if result else 'ERROR'}] join_job_id {u}: {'OK' if result else 'FAIL'}")
@@ -636,7 +619,6 @@ def join_job_id(manager, usernames: list[str] | str, place_id: str, job_id: str,
             len(usernames),
             success,
             failures,
-            successful_launches,
         )
         print(f"[INFO] join_job_id done: {result.message}")
         on_done(bool(result), result)
@@ -681,7 +663,6 @@ def join_small_server(manager, usernames: list[str] | str, place_id: str, on_don
 
             success = 0
             failures: list[tuple[str, OperationResult]] = []
-            successful_launches: list[tuple[str, OperationResult]] = []
             for index, u in enumerate(usernames):
                 try:
                     result = ensure_result(manager.launch_roblox(
@@ -692,7 +673,6 @@ def join_small_server(manager, usernames: list[str] | str, place_id: str, on_don
                     ))
                     if result:
                         success += 1
-                        successful_launches.append((u, result))
                     else:
                         failures.append((u, result))
                     print(f"[{'SUCCESS' if result else 'ERROR'}] join_small_server {u}: {'OK' if result else 'FAIL'}")
@@ -714,7 +694,6 @@ def join_small_server(manager, usernames: list[str] | str, place_id: str, on_don
                 len(usernames),
                 success,
                 failures,
-                successful_launches,
             )
             print(f"[INFO] join_small_server done: {result.message}")
             on_done(bool(result), result)
@@ -911,6 +890,47 @@ def get_browser_result() -> OperationResult:
     S = load_ui_settings()
     browser_type = S.get("browser_type", "chrome")
     return browsers_mod.resolve_browser(browser_type)
+
+
+def launch_browser_home(
+    manager, username: str, stop_event: threading.Event,
+    on_done: Callable[[bool, OperationResult], None],
+) -> None:
+    def _worker():
+        if stop_event.is_set():
+            return
+        driver = None
+        try:
+            browser = get_browser_result()
+            result = manager.open_browser_home(username, browser.data["browser"], stop_event) if browser else browser
+            if result:
+                driver = result.data
+        except Exception as exc:
+            result = OperationResult.failure(
+                "BROWSER_HOME_FAILED", "Roblox Home Could Not Be Opened",
+                "The selected browser could not open Roblox Home.",
+                detail=type(exc).__name__,
+            )
+
+        try:
+            if not stop_event.is_set():
+                if result:
+                    print(f"[SUCCESS] Opened Browser Home for {username}")
+                    on_done(True, OperationResult.success())
+                else:
+                    on_done(False, result)
+            if driver is not None:
+                while not stop_event.wait(0.5):
+                    try:
+                        if not driver.window_handles:
+                            break
+                    except Exception:
+                        break
+        finally:
+            if driver is not None:
+                manager.close_browser_driver(driver)
+
+    threading.Thread(target=_worker, daemon=False, name="launch-browser-home").start()
 
 
 def add_account_browser(manager, on_done: Callable[[bool, str], None] = lambda *_: None, javascript: str = "") -> None:
@@ -1594,6 +1614,12 @@ def _mr_h64_monitor_worker(
 
     while _mr_h64_session_active(stop_event, session_id):
         try:
+            state = _mr_handle
+            if isinstance(state, dict) and state.get("session_id") == session_id and (
+                not state.get("cookie_lock") or not state.get("app_storage_lock")
+            ):
+                if not _try_storage_locks(state):
+                    print("[Multi Roblox] Shared Roblox login data is now protected.")
             process_snapshot = presence_mod.get_roblox_processes(force=True)
             current = {
                 (pid, process_data[0])
@@ -1957,6 +1983,30 @@ def _lock_roblox_storage_file(filename: str) -> dict:
     return {"file": cookie_file, "acquired": True, "offset": 0, "length": lock_length}
 
 
+_STORAGE_LOCKS = (("cookie_lock", "RobloxCookies.dat"), ("app_storage_lock", "appStorage.json"))
+_mr_storage_lock_guard = threading.Lock()
+
+
+def _try_storage_locks(state: dict) -> list[str]:
+    # lock whatever is free, returns the files still held by an open client
+    missing = []
+    with _mr_storage_lock_guard:
+        # multi roblox was turned off, never lock after cleanup
+        if state.get("released"):
+            return []
+        for key, filename in _STORAGE_LOCKS:
+            if state.get(key):
+                continue
+            try:
+                state[key] = _lock_roblox_storage_file(filename)
+            except OSError:
+                missing.append(filename)
+                continue
+            if key == "cookie_lock":
+                state["file"] = state[key]["file"]
+    return missing
+
+
 def enable_multi_roblox(method: str = "default") -> tuple[bool, str]:
     # Startup changes the native context used by every launch entry point.
     # Do not block the UI while an existing launch is being confirmed.
@@ -1996,21 +2046,18 @@ def _enable_multi_roblox(method: str) -> tuple[bool, str]:
             print(f"[Multi Roblox] {h64} is not signed by Microsoft, so it will not be run with administrator rights.")
             return False, "HANDLE64_UNVERIFIED"
 
-        if is_roblox_running():
-            print("[Multi Roblox] Close Roblox before protecting shared account context.")
-            handle64_trust.release_trusted_copies()
-            return False, "ROBLOX_RUNNING"
-
-        cookie_lock = None
-        try:
-            cookie_lock = _lock_roblox_storage_file("RobloxCookies.dat")
-            app_storage_lock = _lock_roblox_storage_file("appStorage.json")
-        except OSError as exc:
-            if cookie_lock:
-                cookie_lock["file"].close()
-            print(f"[Multi Roblox] Could not protect the shared login data: {exc}")
+        storage_state: dict = {}
+        missing = _try_storage_locks(storage_state)
+        if missing and not is_roblox_running():
+            _release_multi_roblox_resources(storage_state)
+            print(f"[Multi Roblox] Could not protect the shared login data: {', '.join(missing)}")
             handle64_trust.release_trusted_copies()
             return False, "ROBLOX_COOKIES_LOCK_FAILED"
+        if missing:
+            print(
+                f"[Multi Roblox] Roblox is open and using {', '.join(missing)}. "
+                "It will be protected as soon as it is free."
+            )
 
         _mr_h64_path = h64
         _mr_h64_session_id += 1
@@ -2025,9 +2072,9 @@ def _enable_multi_roblox(method: str) -> tuple[bool, str]:
         _mr_handle = {
             "mode": "handle64",
             "mutex": None,
-            "file": cookie_lock["file"],
-            "cookie_lock": cookie_lock,
-            "app_storage_lock": app_storage_lock,
+            "file": storage_state.get("file"),
+            "cookie_lock": storage_state.get("cookie_lock"),
+            "app_storage_lock": storage_state.get("app_storage_lock"),
             "session_id": session_id,
         }
         _mr_h64_thread.start()
@@ -2253,6 +2300,8 @@ def disable_multi_roblox():
 
 
 def _release_multi_roblox_resources(state: dict) -> None:
+    with _mr_storage_lock_guard:
+        state["released"] = True
     for lock_name, fallback_file in (("cookie_lock", state.get("file")), ("app_storage_lock", None)):
         storage_lock = state.get(lock_name) or {}
         f = storage_lock.get("file") or fallback_file
