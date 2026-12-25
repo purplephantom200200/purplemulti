@@ -10,6 +10,7 @@ from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication, QDialog
 
 from classes.account_manager import AccountPasswordError
+from classes.operation_result import OperationResult
 from utils import ui
 
 
@@ -134,6 +135,22 @@ class AutoLockWindowTests(unittest.TestCase):
         self.assertEqual(window._page_stack.currentIndex(), 2)
         self.assertTrue(window._nav_panel.isEnabled())
         self.assertFalse(window._activity_filter.eventFilter(window, QEvent(QEvent.Type.Shortcut)))
+
+    def test_locking_disables_the_import_window_that_can_copy_passwords(self):
+        window = self.window()
+        found = OperationResult.success(data={"browser": {}})
+        with patch.object(ui.actions, "get_browser_result", return_value=found), \
+                patch.object(ui.actions, "sign_in_with_browser") as sign_in:
+            window._start_guided_import([("alice", "pw")])
+        sign_in.assert_called_once()
+        dialog = window._guided_import
+        window._lock_app("test")
+        self.assertFalse(dialog.isEnabled())
+        self.unlock(window, "right password")
+        self.assertTrue(dialog.isEnabled())
+        dialog.done(0)
+        self.assertIsNone(window._guided_import)
+        self.assertTrue(sign_in.call_args.args[1].is_set())
 
     def test_without_a_password_there_is_nothing_to_lock(self):
         window = self.window(uses_password=False)

@@ -790,33 +790,6 @@ def parse_user_pass_file(path: str) -> list[tuple[str, str]]:
     return pairs
 
 
-def _build_login_script(username: str, password: str) -> str:
-    return f"""
-    (function() {{
-        function setNativeValue(el, value) {{
-            var proto = Object.getPrototypeOf(el);
-            var setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
-            setter.call(el, value);
-            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-        }}
-        function tryFill(attemptsLeft) {{
-            var userEl = document.getElementById('login-username');
-            var passEl = document.getElementById('login-password');
-            var btn = document.getElementById('login-button');
-            if (userEl && passEl && btn) {{
-                setNativeValue(userEl, {json.dumps(username)});
-                setNativeValue(passEl, {json.dumps(password)});
-                setTimeout(function() {{ btn.click(); }}, 300);
-                return;
-            }}
-            if (attemptsLeft > 0) {{
-                setTimeout(function() {{ tryFill(attemptsLeft - 1); }}, 250);
-            }}
-        }}
-        tryFill(20);
-    }})();
-    """
-
 IMPORT_BATCH_MIN = 1
 IMPORT_BATCH_MAX = 5
 IMPORT_BATCH_SIZE = IMPORT_BATCH_MAX
@@ -830,61 +803,6 @@ def get_import_batch_size(settings: dict | None = None) -> int:
     except (TypeError, ValueError):
         return IMPORT_BATCH_SIZE
     return max(IMPORT_BATCH_MIN, min(IMPORT_BATCH_MAX, value))
-
-
-def import_user_pass(manager, pairs: list[tuple[str, str]], on_done: Callable[[bool, str], None] = lambda *_: None) -> None:
-    if not pairs:
-        on_done(False, "No username:password pairs provided.")
-        return
-
-    browser_result = get_browser_result()
-    if not browser_result:
-        on_done(False, browser_result)
-        return
-    browser = browser_result.data.get("browser")
-
-    def _worker():
-        success_count = 0
-        imported_users: list[str] = []
-        failures: list[OperationResult] = []
-
-        batch_size = get_import_batch_size(load_ui_settings())
-        for start in range(0, len(pairs), batch_size):
-            batch = pairs[start:start + batch_size]
-            existing_before = set(manager.accounts.keys())
-            try:
-                scripts = [_build_login_script(username, password) for username, password in batch]
-                add_result = ensure_result(manager.add_account(
-                    amount=len(batch),
-                    javascript_list=scripts,
-                    browser=browser,
-                    labels=[username for username, _password in batch],
-                ))
-                new_names = set(manager.accounts.keys()) - existing_before
-                if new_names:
-                    success_count += len(new_names)
-                    imported_users.extend(str(name) for name in new_names)
-                else:
-                    print(f"[ERROR] import_user_pass: batch at {start} failed for all {len(batch)} account(s)")
-                    failures.append(add_result)
-            except Exception as exc:
-                print(f"[ERROR] import_user_pass: batch at {start}: {exc}")
-                failures.append(unexpected_result("Importing User:Pass batch", exc))
-
-        if success_count:
-            summary = f"Imported {success_count}/{len(pairs)} account(s)."
-            if imported_users:
-                summary += " " + ", ".join(imported_users)
-            on_done(True, summary)
-        else:
-            result = failures[0] if failures else OperationResult.failure(
-                "USER_PASS_IMPORT_FAILED",
-                "User:Pass Import Failed",
-                f"Failed to import {len(pairs)} account(s).",
-            )
-            on_done(False, result)
-
-    threading.Thread(target=_worker, daemon=True, name="import-user-pass").start()
 
 
 def get_browser_result() -> OperationResult:
@@ -937,8 +855,13 @@ def launch_browser_home(
 def sign_in_with_browser(
     manager, stop_event: threading.Event,
     on_done: Callable[[bool, OperationResult], None] = lambda *_: None,
+    *, app_closing: threading.Event | None = None, area=None, password_for=None,
 ) -> bool:
-    """Open an ordinary browser to sign in by hand. Returns False when no browser is available."""
+    """Open an ordinary browser to sign in by hand. Returns False when no browser is available.
+
+    stop_event closes this browser. on_done is always called, unless the app is closing.
+    """
+    app_closing = app_closing or stop_event
     browser_result = get_browser_result()
     if not browser_result:
         on_done(False, browser_result)
@@ -947,11 +870,13 @@ def sign_in_with_browser(
 
     def _worker():
         try:
-            result = browser_sign_in.sign_in(manager, browser, stop_event)
+            result = browser_sign_in.sign_in(
+                manager, browser, stop_event, area=area, password_for=password_for,
+            )
         except Exception as exc:
             print(f"[ERROR] sign_in_with_browser: {type(exc).__name__}")
             result = unexpected_result("Signing in through the browser", exc)
-        if not stop_event.is_set():
+        if not app_closing.is_set():
             on_done(bool(result), result)
 
     # Not a daemon: when the app closes, the worker still closes the browser and deletes its profile.

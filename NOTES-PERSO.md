@@ -70,8 +70,12 @@ l'équivalent d'une session ouverte : qui le possède contrôle le compte.
 - « Add Account » ouvre un navigateur ordinaire, sans Selenium ni script dans la
   page : tu te connectes et passes la vérification toi-même, puis tu fermes la
   fenêtre (sans te déconnecter) et le compte est ajouté. Le profil temporaire est
-  supprimé ensuite. Le mot de passe tapé n'est pas enregistré. `Import User:Pass`,
-  `Account Creator` et `Javascript` passent toujours par Selenium.
+  supprimé ensuite. Le mot de passe tapé n'est pas enregistré.
+- `Import User:Pass` fait pareil pour une liste : plusieurs navigateurs ordinaires
+  côte à côte (nombre réglable : `Import Browsers at Once`) et une fenêtre d'aide
+  pour copier chaque identifiant. Rien n'est tapé automatiquement : c'est ce qui
+  déclenchait la vérification impossible. Le mot de passe de la liste est enregistré.
+- `Account Creator` et `Javascript` passent toujours par Selenium.
 - `Ctrl+1`, `Ctrl+2`… ouvrent les pages de la barre latérale, dans l'ordre affiché
   (les catégories se déplacent et se masquent).
 - Multi Roblox toujours actif : plus d'interrupteur, il démarre avec l'app.

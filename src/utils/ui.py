@@ -33,7 +33,7 @@ if _ROOT_DIR not in sys.path:
 import psutil
 
 from PySide6.QtCore import (
-    QEvent, QObject, QPoint, QSize, Qt, QTimer, Signal,
+    QEvent, QMimeData, QObject, QPoint, QSize, Qt, QTimer, Signal,
 )
 from PySide6.QtGui import (
     QAction, QColor, QCursor, QFont, QIcon, QPainter, QPainterPath,
@@ -72,6 +72,7 @@ import features.auto_rejoin as ar
 import features.account_filter as account_filter
 import features.account_order as account_order
 import features.avatars as avatars
+import features.browser_sign_in as browser_sign_in
 import features.cookie_validator as cookie_validator_mod
 import features.chromium as chromium_mod
 import features.diagnostics as diagnostics
@@ -554,6 +555,7 @@ class _Bridge(QObject):
     roblox_settings_path_changed = Signal(object)
     console_wakeup = Signal()
     auto_backup_done = Signal(object) # OperationResult from an automatic or manual auto-backup run
+    guided_sign_in_done = Signal(object, int, object) # (dialog, row, OperationResult) from a sign-in worker
     login_challenge = Signal(str) # account label whose login browser shows a verification
 
 
@@ -1185,6 +1187,7 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         self._tray_detached_states: dict[int, str] = {}
         self._shutdown_cleanup_done = False
         self._browser_home_stop = threading.Event()
+        self._guided_import: _GuidedSignInDialog | None = None
         self._admin_restart_pending = False
         self._page_hosts: dict[int, _DetachablePageHost] = {}
         self._detached_windows: dict[int, _DetachedPageWindow] = {}
@@ -1250,6 +1253,7 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         self._bridge.join_place_resolved.connect(self._on_join_place_resolved)
         self._bridge.auto_backup_done.connect(self._on_auto_backup_done)
         self._bridge.login_challenge.connect(self._on_login_challenge)
+        self._bridge.guided_sign_in_done.connect(self._on_guided_sign_in_done)
         self.manager.login_challenge_callback = self._bridge.login_challenge.emit
         self._bridge.recent_game_saved.connect(self._refresh_recent_games)
         self._bridge.headless_update.connect(self._on_headless_update)
@@ -3270,7 +3274,7 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         import_browsers_label = QLabel("Import Browsers at Once")
         import_browsers_label.setToolTip(
             "How many browser windows User:Pass import opens together.\n"
-            "Lower it on slower computers or if logins fail when many windows open."
+            "You sign in to each one yourself. Lower it if the windows overlap too much."
         )
         import_browsers_row.addWidget(import_browsers_label)
         import_browsers_row.addStretch(1)
@@ -5887,6 +5891,8 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         self._hide_detached_pages_for_tray()
         self._tray_detached_states = {**kept_states, **self._tray_detached_states}
         self._nav_panel.setEnabled(False)
+        if self._guided_import is not None:
+            self._guided_import.setEnabled(False)  # it can copy passwords
         self._lock_form.reset()
         self._page_stack.setCurrentWidget(self._lock_page)
         self._lock_form.entry.setFocus()
@@ -5904,6 +5910,8 @@ class AccountManagerUIQt(QMainWindow): # Main Window
     def _unlock_app(self) -> None:
         self._locked = False
         self._nav_panel.setEnabled(True)
+        if self._guided_import is not None:
+            self._guided_import.setEnabled(True)
         self._page_stack.setCurrentIndex(getattr(self, "_lock_return_index", 0))
         self._activity_filter.last_activity = time.monotonic()
         if self.isVisible():
@@ -6762,6 +6770,8 @@ class AccountManagerUIQt(QMainWindow): # Main Window
             return
         self._shutdown_cleanup_done = True
         self._browser_home_stop.set()
+        if getattr(self, "_guided_import", None) is not None:
+            self._guided_import.done(0)
         try:
             self._close_detached_pages()
         except Exception:
@@ -7599,13 +7609,45 @@ class AccountManagerUIQt(QMainWindow): # Main Window
             )
 
     def _on_import_userpass(self):
+        if self._guided_import is not None:
+            self._guided_import.raise_()
+            self._guided_import.activateWindow()
+            return
         dlg = _ImportUserPassDialog(self)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.pairs:
-            actions.import_user_pass(
-                self.manager,
-                dlg.pairs,
-                on_done=self._on_add_done,
+            self._start_guided_import(dlg.pairs)
+
+    def _start_guided_import(self, pairs: list[tuple[str, str]]) -> None:
+        browser = actions.get_browser_result()
+        if not browser:
+            self._show_operation_error(browser)
+            return
+        dialog = _GuidedSignInDialog(pairs, actions.get_import_batch_size(actions.load_ui_settings()), self)
+        self._guided_import = dialog
+
+        def _open(index: int, area) -> None:
+            actions.sign_in_with_browser(
+                self.manager, dialog.stop_event,
+                on_done=lambda _ok, result: self._bridge.guided_sign_in_done.emit(dialog, index, result),
+                app_closing=self._browser_home_stop, area=area,
+                password_for=lambda username: browser_sign_in.listed_password(username, pairs),
             )
+
+        def _finished(_code) -> None:
+            self._guided_import = None
+            dialog.deleteLater()
+
+        dialog.sign_in_requested.connect(_open)
+        dialog.finished.connect(_finished)
+        dialog.show()
+        dialog.start()
+
+    def _on_guided_sign_in_done(self, dialog, index: int, result) -> None:
+        if result:
+            self._refresh_account_list()
+        # A window can finish after its import was stopped: the account is still listed above.
+        if dialog is self._guided_import:
+            dialog.finish(index, result)
 
     def _on_account_creator(self):
         dlg = _AccountCreatorDialog(self)
@@ -9141,7 +9183,8 @@ class _ImportUserPassDialog(QDialog):
         lay.setSpacing(10)
 
         lay.addWidget(QLabel("Import Accounts from Username:Password"))
-        desc = QLabel("Enter one account per row, or import a .txt file of Username:Password lines.")
+        desc = QLabel("Enter one account per row, or import a .txt file of Username:Password lines. "
+            "You then sign in to each account yourself, in normal browser windows.")
         desc.setWordWrap(True)
         theme_runtime.bind_style(desc, f'color: {theme_styles.MUTED}; font-size: 12px;')
         lay.addWidget(desc)
@@ -9241,6 +9284,167 @@ class _ImportUserPassDialog(QDialog):
             return
         self.pairs = pairs
         self.accept()
+
+
+class _GuidedSignInDialog(QDialog):
+    """Signs in several listed accounts by hand, a few ordinary browser windows at a time.
+
+    Nothing is typed in the pages: the person copies each login from here. Closing a
+    signed-in window adds its account and opens the next one.
+    """
+
+    sign_in_requested = Signal(int, object) # (row, window area)
+
+    def __init__(self, pairs: list[tuple[str, str]], limit: int, parent=None):
+        super().__init__(parent)
+        self.pairs = list(pairs)
+        self.stop_event = threading.Event()
+        self._limit = max(1, limit)
+        self._states = ["waiting"] * len(self.pairs)
+        self._slots: dict[int, int] = {} # {row: window number, from 0}
+        self._rows: list[tuple[QLabel, QPushButton]] = []
+        self._copied_password = ""
+
+        self.setWindowTitle("Import User:Pass")
+        # Stays above the browsers it is used with.
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.setMinimumSize(600, 300)
+        self.resize(640, 420)
+        theme_runtime.bind_style(self, theme_styles.DIALOG)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(10)
+        lay.addWidget(ui_kit.caption(
+            "1. Paste each username and password in one of the open windows (any of them), and complete the verification if asked.\n"
+            "2. When the Roblox home page appears, close that window without logging out.\n"
+            "The account is added and the next window opens."
+        ))
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        rows_widget = QWidget()
+        rows_lay = QVBoxLayout(rows_widget)
+        rows_lay.setContentsMargins(0, 0, 6, 0)
+        rows_lay.setSpacing(6)
+        for index, (login, _password) in enumerate(self.pairs):
+            rows_lay.addLayout(self._build_row(index, login))
+        rows_lay.addStretch(1)
+        scroll.setWidget(rows_widget)
+        lay.addWidget(scroll, 1)
+
+        footer = QHBoxLayout()
+        self._progress = ui_kit.caption(wrap=False)
+        footer.addWidget(self._progress)
+        footer.addStretch(1)
+        self._close_btn = QPushButton("Stop")
+        self._close_btn.setAutoDefault(False)
+        self._close_btn.clicked.connect(self.reject)
+        footer.addWidget(self._close_btn)
+        lay.addLayout(footer)
+        self._refresh()
+
+    def _build_row(self, index: int, login: str) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        name = QLabel(login)
+        name.setTextFormat(Qt.TextFormat.PlainText)
+        name.setMinimumWidth(60)
+        name.setToolTip(login)
+        row.addWidget(name, 1)
+        status = ui_kit.chip()
+        row.addWidget(status)
+        retry = QPushButton("Retry")
+        retry.clicked.connect(lambda _=False, i=index: self._retry(i))
+        copy_user = QPushButton("Copy Username")
+        copy_user.clicked.connect(lambda _=False, i=index: self._copy(i, 0))
+        copy_password = QPushButton("Copy Password")
+        copy_password.clicked.connect(lambda _=False, i=index: self._copy(i, 1))
+        for button in (retry, copy_user, copy_password):
+            button.setAutoDefault(False)
+            row.addWidget(button)
+        self._rows.append((status, retry))
+        return row
+
+    def start(self) -> None:
+        """Open windows for the next waiting accounts, up to the chosen number at once."""
+        while not self.stop_event.is_set() and len(self._slots) < self._limit and "waiting" in self._states:
+            index = self._states.index("waiting")
+            slot = next(n for n in range(self._limit) if n not in self._slots.values())
+            self._states[index] = "open"
+            self._slots[index] = slot
+            screen = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+            area = browser_sign_in.window_area(
+                slot, min(self._limit, len(self.pairs)),
+                (screen.x(), screen.y(), screen.width(), screen.height()),
+            )
+            self.sign_in_requested.emit(index, area)
+        self._refresh()
+
+    def finish(self, index: int, result: OperationResult) -> None:
+        """Record what happened in the window opened for this row."""
+        self._slots.pop(index, None)
+        if result:
+            username = str(result.data).lower()
+            # The person may have signed in a listed account in another account's window.
+            row = next((i for i, (login, _) in enumerate(self.pairs) if login.lower() == username), index)
+            self._states[row] = "added"
+        if self._states[index] == "open":
+            closed = result or result.code == "SIGN_IN_NOT_COMPLETED"
+            self._states[index] = "closed" if closed else "failed"
+            self._rows[index][0].setToolTip("" if closed else result.message)
+        self.start()
+
+    def _retry(self, index: int) -> None:
+        self._states[index] = "waiting"
+        self.start()
+
+    def _refresh(self) -> None:
+        for index, (status, retry) in enumerate(self._rows):
+            state = self._states[index]
+            text, tone = {
+                "waiting": ("Waiting", ""),
+                "open": ("Sign in now", "accent"),
+                "added": ("Added", "success"),
+                "closed": ("Not signed in", "warning"),
+                "failed": ("Failed", "error"),
+            }[state]
+            ui_kit.set_chip(status, text, tone)
+            retry.setVisible(state in ("closed", "failed"))
+        self._progress.setText(f"{self._states.count('added')} of {len(self._states)} added")
+        self._close_btn.setText("Stop" if self._slots or "waiting" in self._states else "Close")
+
+    def _copy(self, index: int, field: int) -> None:
+        value = self.pairs[index][field]
+        data = QMimeData()
+        data.setText(value)
+        if field == 1:
+            self._copied_password = value
+            # Keeps the password out of the Windows clipboard history (Win+V) and its sync.
+            data.setData(
+                'application/x-qt-windows-mime;value="ExcludeClipboardContentFromMonitorProcessing"', b"1"
+            )
+        QApplication.clipboard().setMimeData(data)
+
+    def reject(self) -> None:
+        if self._slots:
+            reply = QMessageBox.question(
+                self, "Stop Import",
+                f"{len(self._slots)} browser window(s) will be closed. Accounts already added are kept.\n\nStop now?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        super().reject()
+
+    def done(self, code: int) -> None:
+        self.stop_event.set()
+        clipboard = QApplication.clipboard()
+        if self._copied_password and clipboard.text() == self._copied_password:
+            clipboard.clear()
+        super().done(code)
 
 
 class _AddJavascriptDialog(QDialog):

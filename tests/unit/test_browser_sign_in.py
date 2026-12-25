@@ -103,6 +103,54 @@ class BrowserSignInTests(unittest.TestCase):
         account = am.RobloxAccountManager().accounts["alice"]
         self.assertEqual((account["cookie"], account["password"], account["note"]), (COOKIE, "hunter2", "main"))
 
+    def test_the_listed_password_is_saved_with_the_account(self):
+        self.manager.accounts["alice"] = {"cookie": "old", "password": "old"}
+        asked = []
+        result = browser_sign_in.sign_in(
+            self.manager, self.browser(), password_for=lambda name: (asked.append(name), "listed")[1],
+        )
+        self.assertTrue(result)
+        self.assertEqual(asked, ["alice"])
+        self.assertEqual(am.RobloxAccountManager().accounts["alice"]["password"], "listed")
+
+    def test_the_password_follows_the_account_that_signed_in(self):
+        pairs = [("Alice", "a"), ("bob", "b")]
+        self.assertEqual(browser_sign_in.listed_password("alice", pairs), "a")
+        self.assertEqual(browser_sign_in.listed_password("stranger", pairs), "")
+        pairs.append(("carl@example.com", "c"))
+        self.assertEqual(browser_sign_in.listed_password("carl", pairs), "c")
+        pairs.append(("dan@example.com", "d"))
+        self.assertEqual(browser_sign_in.listed_password("carl", pairs), "", "two e-mails: not known")
+
+    def test_windows_stay_on_the_screen_and_do_not_share_a_place(self):
+        for screen in ((0, 0, 1920, 1040), (0, 0, 1366, 728), (1920, 0, 2560, 1400)):
+            for count in range(1, 6):
+                with self.subTest(screen=screen, count=count):
+                    areas = [browser_sign_in.window_area(n, count, screen) for n in range(count)]
+                    self.assertEqual(len({area[:2] for area in areas}), count)
+                    for x, y, width, height in areas:
+                        self.assertGreaterEqual(x, screen[0])
+                        self.assertGreaterEqual(y, screen[1])
+                        self.assertLessEqual(x + width, screen[0] + screen[2])
+                        self.assertLessEqual(y + height, screen[1] + screen[3])
+
+    def test_a_stopped_import_still_reports_unless_the_app_is_closing(self):
+        failure = OperationResult.failure("SIGN_IN_CANCELLED", "Stopped", "Stopped.")
+        found = OperationResult.success(data={"browser": self.browser()})
+        for app_closes, calls in ((False, 1), (True, 0)):
+            stop, app_closing, done = threading.Event(), threading.Event(), mock.Mock()
+            stop.set()
+            if app_closes:
+                app_closing.set()
+            with self.subTest(app_closes=app_closes), \
+                    mock.patch.object(account_actions, "get_browser_result", return_value=found), \
+                    mock.patch.object(browser_sign_in, "sign_in", return_value=failure):
+                account_actions.sign_in_with_browser(self.manager, stop, done, app_closing=app_closing)
+                for thread in threading.enumerate():
+                    if thread.name == "browser-sign-in":
+                        thread.join(5)
+                self.assertEqual(done.call_count, calls)
+
     def test_firefox_is_read_from_its_cookie_file(self):
         def start(_command):
             with closing(sqlite3.connect(os.path.join(self.profile(), "cookies.sqlite"))) as db:
