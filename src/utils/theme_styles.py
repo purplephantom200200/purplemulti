@@ -285,8 +285,9 @@ COMMON = (
     'QComboBox:hover { border-color: @RAM_HOVER@; }'
     'QComboBox::drop-down { border: 0; width: 26px; }'
     'QComboBox::down-arrow { image: url(@RAM_ARROW@); width: 12px; height: 12px; }'
+    # No right padding: since Qt 6.12.1 it is taken from the editor and narrow fields get cut off.
     'QAbstractSpinBox { background: @RAM_INPUT@; color: @RAM_TEXT@; min-height: 32px;'
-    ' border: 1px solid @RAM_LINE@; border-radius: 8px; padding: 0 8px; }'
+    ' border: 1px solid @RAM_LINE@; border-radius: 8px; padding: 0 0 0 8px; }'
     'QAbstractSpinBox:hover { border-color: @RAM_HOVER@; }'
     'QAbstractSpinBox:focus { border-color: @RAM_ACCENT@; }'
     # Styled spin boxes collapse their editor to 1px unless the buttons sit on the border box.
