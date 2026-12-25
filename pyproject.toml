@@ -5,7 +5,8 @@ description = "A Windows desktop application for managing multiple Roblox accoun
 readme = "README.md"
 requires-python = ">=3.15,<3.16"
 dependencies = [
-    "pycryptodome>=3.15.0",
+    # 4.8.0: Microsoft Defender quarantines its _raw_aes.pyd (Trojan:Win32/Posilod.EB!cl), which breaks the exe.
+    "pycryptodome>=3.15.0,!=4.8.0",
     "psutil>=5.9.0",
     # Essentials + Addons (QtMultimedia for video backgrounds). The "pyside6" meta
     # package would also install WebEngine and Pdf (~355 MB) that the app never uses.
