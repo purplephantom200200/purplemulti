@@ -424,7 +424,9 @@ class RobloxAccountManager:
             return browser.get(key, default)
         return getattr(browser, key, default)
 
-    def setup_browser_driver(self, browser=None, browser_path=None, *, interactive=False):
+    def setup_browser_driver(self, browser=None, browser_path=None, *, interactive=False,
+                             profile_dir=None, headless=False):
+        # profile_dir reuses an existing profile, which is deleted with the driver like a new one.
         if browser is None:
             selected_key = "chromium" if browser_path and "chromium" in browser_path.lower() else "chrome"
             bundled_driver = (
@@ -446,7 +448,7 @@ class RobloxAccountManager:
         executable_path = self._browser_value(browser, "executable_path", "")
         driver_path = self._browser_value(browser, "driver_path", "")
         bundled = bool(self._browser_value(browser, "bundled", False))
-        profile_dir = self.create_temp_profile()
+        profile_dir = profile_dir or self.create_temp_profile()
 
         if executable_path and not os.path.isfile(executable_path):
             self.cleanup_temp_profile(profile_dir)
@@ -507,6 +509,9 @@ class RobloxAccountManager:
                     "Select Chrome, Firefox, Edge, or Chromium in Browser Engine settings.",
                     detail=f"Configured browser: {browser_key}",
                 )
+
+            if headless:
+                options.add_argument("-headless" if browser_key == "firefox" else "--headless=new")
 
             with self._browser_setup_lock:
                 if browser_key == "firefox":

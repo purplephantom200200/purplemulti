@@ -28,6 +28,7 @@ from ctypes import wintypes
 from typing import Callable
 from classes.operation_result import OperationResult, ensure_result, unexpected_result
 from classes.roblox_api import RobloxAPI
+import features.browser_sign_in as browser_sign_in
 import features.browsers as browsers_mod
 import features.handle64_trust as handle64_trust
 import features.headless_manager as headless_manager_mod
@@ -931,6 +932,31 @@ def launch_browser_home(
                 manager.close_browser_driver(driver)
 
     threading.Thread(target=_worker, daemon=False, name="launch-browser-home").start()
+
+
+def sign_in_with_browser(
+    manager, stop_event: threading.Event,
+    on_done: Callable[[bool, OperationResult], None] = lambda *_: None,
+) -> bool:
+    """Open an ordinary browser to sign in by hand. Returns False when no browser is available."""
+    browser_result = get_browser_result()
+    if not browser_result:
+        on_done(False, browser_result)
+        return False
+    browser = browser_result.data["browser"]
+
+    def _worker():
+        try:
+            result = browser_sign_in.sign_in(manager, browser, stop_event)
+        except Exception as exc:
+            print(f"[ERROR] sign_in_with_browser: {type(exc).__name__}")
+            result = unexpected_result("Signing in through the browser", exc)
+        if not stop_event.is_set():
+            on_done(bool(result), result)
+
+    # Not a daemon: when the app closes, the worker still closes the browser and deletes its profile.
+    threading.Thread(target=_worker, daemon=False, name="browser-sign-in").start()
+    return True
 
 
 def add_account_browser(manager, on_done: Callable[[bool, str], None] = lambda *_: None, javascript: str = "") -> None:

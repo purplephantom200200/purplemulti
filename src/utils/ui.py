@@ -2283,6 +2283,7 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         act_userpass.triggered.connect(self._on_import_userpass)
         act_creator.triggered.connect(self._on_account_creator)
         act_js.triggered.connect(self._on_add_javascript)
+        self._add_btn.setToolTip("Sign in through your browser, then close its window to add the account")
         self._add_btn.clicked.connect(self._on_add_account_browser)
 
         note_btn = QPushButton("Edit Note")
@@ -7581,10 +7582,12 @@ class AccountManagerUIQt(QMainWindow): # Main Window
         threading.Thread(target=_resolve_worker, daemon=True, name="resolve-current-place").start()
 
     def _on_add_account_browser(self):
-        actions.add_account_browser(
-            self.manager,
-            on_done=self._on_add_done,
-        )
+        if actions.sign_in_with_browser(self.manager, self._browser_home_stop, on_done=self._on_add_done):
+            self._toast.show_message(
+                "Sign in to Roblox in the browser window. Once the home page appears, "
+                "close the browser without logging out: the account is then added here.",
+                seconds=30,
+            )
 
     def _on_import_cookie(self):
         dlg = _ImportCookieDialog(self)

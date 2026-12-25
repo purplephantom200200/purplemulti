@@ -28,7 +28,8 @@ les fusions avec l'original restent simples.
 | Partie | Fichier | Rôle |
 | --- | --- | --- |
 | Interface | `src/utils/ui.py` | Toute l'UI PySide6 (8 800 lignes) |
-| Comptes | `src/classes/account_manager.py` | Liste des comptes, sauvegarde atomique, `.bak`, connexion via Selenium |
+| Comptes | `src/classes/account_manager.py` | Liste des comptes, sauvegarde atomique, `.bak`, connexions automatisées via Selenium |
+| Ajout à la main | `src/features/browser_sign_in.py` | Bouton « Add Account » : navigateur normal, session lue après sa fermeture |
 | API Roblox | `src/classes/roblox_api.py` | Cookie → ticket d'authentification → lien `roblox-player:` → lancement du client |
 | Chiffrement | `src/classes/encryption.py` | Modes Windows (DPAPI), mot de passe, ou aucun |
 | Multi-instance | `src/features/account_actions.py` | Mutex singleton de Roblox, ou fermeture du handle via Handle64 |
@@ -66,7 +67,13 @@ l'équivalent d'une session ouverte : qui le possède contrôle le compte.
 
 - Interface refaite : thème violet par défaut, nouvelle icône, barre latérale,
   cartes, interrupteurs et réglages en onglets.
-- `Ctrl+1`, `Ctrl+2`… ouvrent les pages de la barre latérale, dans l'ordre.
+- « Add Account » ouvre un navigateur ordinaire, sans Selenium ni script dans la
+  page : tu te connectes et passes la vérification toi-même, puis tu fermes la
+  fenêtre (sans te déconnecter) et le compte est ajouté. Le profil temporaire est
+  supprimé ensuite. Le mot de passe tapé n'est pas enregistré. `Import User:Pass`,
+  `Account Creator` et `Javascript` passent toujours par Selenium.
+- `Ctrl+1`, `Ctrl+2`… ouvrent les pages de la barre latérale, dans l'ordre affiché
+  (les catégories se déplacent et se masquent).
 - Multi Roblox toujours actif : plus d'interrupteur, il démarre avec l'app.
   Si Roblox est déjà ouvert et que tu refuses de le fermer, la page Multi
   Roblox affiche « Start Now ». Le choix Default / Handle64 reste sur la page.
@@ -76,7 +83,7 @@ l'équivalent d'une session ouverte : qui le possède contrôle le compte.
   est rangé avec les comptes chiffrés, et effacé si tu désactives la fonction.
   Pour restaurer : `Import Accounts` + ce mot de passe. Code :
   `src/features/auto_backup.py`.
-- Page Donations : elle n'apparaît que si `DONATION_LINKS`, en haut de
+- Onglet `Settings > Donations` : il n'apparaît que si `DONATION_LINKS`, en haut de
   `src/utils/ui.py`, contient au moins un lien (PayPal, Ko-fi…). Chaque lien
   a une carte avec « Copy Link » et « Open ».
 - Listes vides (comptes, Auto-Rejoin, jeux récents) : message centré qui dit
